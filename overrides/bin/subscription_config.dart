@@ -1,10 +1,38 @@
+import 'dart:convert';
 import 'package:yaml/yaml.dart';
 import 'package:yaml_edit/yaml_edit.dart';
-import 'subscription_filter.dart';
-import 'config_management.dart' show rulePolicy;
-import 'subscription_host.dart';
-import 'node_link.dart';
-import 'proxy_chain.dart';
+import '../lib/shared/android/subscription_filter.dart';
+import '../lib/shared/android/config_management.dart' show rulePolicy;
+import '../lib/shared/android/subscription_host.dart';
+import '../lib/shared/android/node_link.dart';
+import '../lib/shared/android/proxy_chain.dart';
+
+const subscriptionOwnersPrefix = '# Mclash OpenWrt subscription-owners: ';
+
+Map<String, String>? readSubscriptionOwners(String content) {
+  for (final line in content.split('\n')) {
+    if (line.startsWith(subscriptionOwnersPrefix)) {
+      final decoded = jsonDecode(line.substring(subscriptionOwnersPrefix.length));
+      if (decoded is Map) {
+        return {
+          for (final entry in decoded.entries)
+            if (entry.key is String && entry.value is String)
+              entry.key as String: entry.value as String
+        };
+      }
+    }
+  }
+  return null;
+}
+
+String writeSubscriptionOwners(String content, Map<String, String>? owners) {
+  final body = content
+      .split('\n')
+      .where((line) => !line.startsWith(subscriptionOwnersPrefix))
+      .join('\n');
+  if (owners == null || owners.isEmpty) return body;
+  return '$subscriptionOwnersPrefix${jsonEncode(owners)}\n$body';
+}
 
 Object? _plainSubscriptionValue(Object? value) {
   if (value is Map) {
@@ -44,18 +72,53 @@ List<String> subscriptionSources(String content, int count, {List<String>? prefi
   if (count < 1) return [];
   final config = loadYaml(content) as Map;
   final manual = readManualNodeNames(content).toSet();
+  final owners = readSubscriptionOwners(content);
   final batches = List.generate(count, (_) => <Map<String, dynamic>>[]);
+  final resolvedOwner = <String, String>{};
+  final rawNodes = <Map<String, dynamic>>[];
+  final hasEmptyTag = tags.contains('');
   for (final value in config['proxies'] as List? ?? []) {
     final node = Map<String, dynamic>.from(_plainSubscriptionValue(value) as Map);
     final name = node['name'] as String;
     if (manual.contains(name)) continue;
-    var index = tags.indexWhere((tag) => tag.isNotEmpty && name.startsWith(tag));
-    if (index < 0) index = tags.indexOf('');
-    if (index < 0) throw const FormatException('Unable to identify subscription node ownership; update all subscriptions first');
-    final prefix = tags[index];
+    String? ownerPrefix;
+    if (owners != null) {
+      final candidate = owners[name];
+      if (candidate == null ||
+          !tags.contains(candidate) ||
+          (candidate.isNotEmpty && !name.startsWith(candidate))) {
+        throw const FormatException('Unable to reliably identify subscription node ownership; re-download all subscriptions; original configuration retained');
+      }
+      ownerPrefix = candidate;
+    } else {
+      final matches = [
+        for (final tag in tags)
+          if (tag.isNotEmpty && name.startsWith(tag)) tag
+      ];
+      if (matches.length > 1 || (matches.length == 1 && hasEmptyTag)) {
+        throw const FormatException('Unable to reliably identify subscription node ownership; re-download all subscriptions; original configuration retained');
+      }
+      if (matches.length == 1) {
+        ownerPrefix = matches.single;
+      } else if (hasEmptyTag) {
+        ownerPrefix = '';
+      } else {
+        throw const FormatException('Unable to reliably identify subscription node ownership; re-download all subscriptions; original configuration retained');
+      }
+    }
+    resolvedOwner[name] = ownerPrefix;
+    rawNodes.add(node);
+  }
+  for (final node in rawNodes) {
+    final name = node['name'] as String;
+    final prefix = resolvedOwner[name]!;
+    final index = tags.indexOf(prefix);
     node['name'] = name.substring(prefix.length);
     final upstream = node['dialer-proxy'];
-    if (prefix.isNotEmpty && upstream is String && upstream.startsWith(prefix)) {
+    if (prefix.isNotEmpty &&
+        upstream is String &&
+        resolvedOwner[upstream] == prefix &&
+        upstream.startsWith(prefix)) {
       node['dialer-proxy'] = upstream.substring(prefix.length);
     }
     batches[index].add(node);
@@ -93,13 +156,19 @@ String mergeSubscriptionSources(List<String> sources, {List<String>? prefixes}) 
     batches.add(batch);
   }
   final merged = <Map<String, dynamic>>[];
+  final owners = <String, String>{};
   for (var i = 0; i < batches.length; i++) {
     final renamed = {
       for (final node in batches[i])
         node['name'] as String: '${tags[i]}${node['name']}'
     };
     for (final node in batches[i]) {
-      node['name'] = renamed[node['name']];
+      final finalName = renamed[node['name']]!;
+      if (owners.containsKey(finalName)) {
+        throw FormatException('Duplicate subscription node name: $finalName');
+      }
+      owners[finalName] = tags[i];
+      node['name'] = finalName;
       final upstream = node['dialer-proxy'];
       if (renamed.containsKey(upstream)) {
         node['dialer-proxy'] = renamed[upstream];
@@ -112,7 +181,8 @@ String mergeSubscriptionSources(List<String> sources, {List<String>? prefixes}) 
     }
     merged.addAll(batches[i]);
   }
-  return (YamlEditor('')..update([], {'proxies': merged})).toString();
+  return writeSubscriptionOwners(
+      (YamlEditor('')..update([], {'proxies': merged})).toString(), owners);
 }
 
 /// Refreshes nodes while retaining user routing and proxy groups.
@@ -125,6 +195,10 @@ String buildSubscriptionConfig(String template, String subscription,
       'Subscription has no embedded proxies; use a Mihomo subscription containing nodes',
     );
   }
+  final incomingOwners = readSubscriptionOwners(subscription);
+  final manualNames = previousConfig == null
+      ? <String>{}
+      : readManualNodeNames(previousConfig).toSet();
   final nodes = mergeManualNodes(downloaded, previousConfig);
   final names = <String>[];
   for (final node in nodes) {
@@ -158,7 +232,7 @@ String buildSubscriptionConfig(String template, String subscription,
   }
   final configContent = previousConfig ?? template;
   final config = loadYaml(configContent) as YamlMap;
-  final groups = config['proxy-groups'] as YamlList;
+  final groups = config['proxy-groups'] as List? ?? [];
   final reserved = <String>{
     'DIRECT',
     'REJECT',
@@ -172,28 +246,45 @@ String buildSubscriptionConfig(String template, String subscription,
     throw const FormatException('Subscription node name conflicts with a default policy');
   }
   final editor = YamlEditor(configContent);
-  if (config.containsKey('proxy-providers')) editor.remove(['proxy-providers']);
+  if (previousConfig == null && config.containsKey('proxy-providers')) editor.remove(['proxy-providers']);
   editor.update(['proxies'], nodes);
+  final filters = readSubscriptionFilters(configContent);
   for (var i = 0; i < groups.length; i++) {
     final group = groups[i] as YamlMap;
-    if (group.containsKey('use')) editor.remove(['proxy-groups', i, 'use']);
+    if (previousConfig == null) {
+      for (final key in ['use', 'include-all', 'include-all-proxies', 'include-all-providers', 'filter', 'empty-fallback']) {
+        if (group.containsKey(key)) editor.remove(['proxy-groups', i, key]);
+      }
+    }
+    final hasDynamic = previousConfig != null && hasDynamicGroupSource(group);
+    final hasFallback = previousConfig != null && hasEmptyFallback(group);
     final selected = (group['proxies'] as List? ?? [])
         .where((name) => names.contains(name) || reserved.contains(name))
         .toList();
-    editor.update(['proxy-groups', i, 'proxies'],
-        selected.isEmpty ? ['DIRECT'] : selected);
+    if (group.containsKey('proxies') || selected.isNotEmpty || !hasDynamic) {
+      editor.update(['proxy-groups', i, 'proxies'],
+          selected.isEmpty && !hasDynamic && !filters.containsKey(group['name'])
+              ? [hasFallback ? (group['empty-fallback'] as String).trim() : 'DIRECT']
+              : selected);
+    }
   }
   final filtered = applySubscriptionFilters(
-      editor.toString(), readSubscriptionFilters(configContent),
-      allowEmpty: allowEmpty);
+      editor.toString(), filters,
+      allowEmpty: allowEmpty, preserveUse: previousConfig != null);
   final host = readSubscriptionHost(previousConfig ?? template);
-  final result = host.isEmpty || nodes.isEmpty
-      ? filtered
-      : editSubscriptionHost(filtered, host);
-  return restoreManualNodes(
+  final result = restoreManualNodes(
       applySavedProxyChains(
           writeManualNodeNames(
-              result, readManualNodeNames(previousConfig ?? '')),
+              filtered, readManualNodeNames(previousConfig ?? '')),
           previousConfig ?? ''),
       previousConfig);
+  final withHost = host.isEmpty || nodes.isEmpty ? result : editSubscriptionHost(result, host);
+  final finalOwners = incomingOwners == null
+      ? null
+      : {
+          for (final name in names)
+            if (!manualNames.contains(name) && incomingOwners.containsKey(name))
+              name: incomingOwners[name]!
+        };
+  return writeSubscriptionOwners(withHost, finalOwners);
 }

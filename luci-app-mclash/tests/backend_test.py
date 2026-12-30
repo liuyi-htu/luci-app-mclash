@@ -2,6 +2,11 @@
 """Exercise destructive failure paths with isolated fake core/service commands."""
 from pathlib import Path
 import os
+import json
+import shutil
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import subprocess
 import tempfile
 import unittest
@@ -62,9 +67,145 @@ exit 1
         (self.base/'curl').write_text('#!/bin/sh\n[ ! -f ' + str(self.base/'fail-fetch') + ' ] || exit 28\nwhile [ "$1" != --output ]; do shift; done\nshift; printf "proxies: []\\n" > "$1"\n')
         (self.base/'curl').chmod(0o755)
 
-    def run_command(self, action):
-        return subprocess.run(['busybox', 'ash', str(self.script), action],
+    def run_command(self, action, *args):
+        return subprocess.run(['busybox', 'ash', str(self.script), action, *args],
                               capture_output=True, text=True)
+
+    def test_interleaved_uploads_use_their_own_content_and_revision(self):
+        version = self.run_command('read-config-versioned').stdout.splitlines()[0]
+        first_id, second_id = 'a' * 32, 'b' * 32
+        first = self.upload.with_suffix('.yaml.' + first_id)
+        second = self.upload.with_suffix('.yaml.' + second_id)
+        first.write_text(f'# Mclash base-version: {version}\nvalid first config\n')
+        second.write_text(f'# Mclash base-version: {version}\nvalid second config\n')
+        self.assertEqual(self.run_command('validate').returncode, 0)
+        result = self.run_command('save', first_id)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
+        result = self.run_command('save', second_id)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('modified elsewhere', result.stderr)
+        self.assertEqual(self.config.read_text(), 'valid first config\n')
+        self.assertFalse(second.exists())
+
+    def test_subscription_uses_private_runtime_proxy_config(self):
+        fakebin = self.base / 'bin'
+        fakebin.mkdir()
+        parser = fakebin / 'jsonfilter'
+        parser.write_text('''#!/usr/bin/python3
+import json, sys
+args = sys.argv[1:]
+data = json.load(open(args[args.index('-i')+1]))
+print(data.get(args[args.index('-e')+1].removeprefix('@.'), ''))
+''')
+        parser.chmod(0o755)
+        source = self.script.read_text().replace('ACTION="$1"', 'service_active() { return 0; }\nrunning() { return 0; }\nACTION="$1"')
+        source = source.replace('/tmp/mclash-subscription-proxy.XXXXXX', str(self.base / 'proxy.XXXXXX'))
+        self.script.write_text(source)
+        runtime = self.base / 'runtime'
+        runtime.mkdir()
+        (runtime / 'runtime.yaml').write_text('mixed-port: 17890\n')
+        capture = self.base / 'curl-config'
+        (self.base / 'curl').write_text('''#!/usr/bin/python3
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+Path(%r).write_text(Path(args[args.index('--config')+1]).read_text())
+Path(args[args.index('--output')+1]).write_text('proxies: []\\n')
+''' % str(capture))
+        def fetch(request):
+            (self.base / 'url').write_text('https://example.org/sub')
+            (self.base / 'request').write_text(json.dumps(request))
+            return subprocess.run(['busybox', 'ash', str(self.script), 'fetch-subscription'], capture_output=True, text=True,
+                                  env=dict(os.environ, PATH=str(fakebin)+':'+os.environ['PATH']))
+        result = fetch({'proxy':'socks5h://127.0.0.1:17890','credentials':'fixture:p"a\\ss'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('proxy = "socks5h://127.0.0.1:17890"', capture.read_text())
+        self.assertIn('proxy-user = "fixture:p\\"a\\\\ss"', capture.read_text())
+        self.assertNotIn('fixture', result.stdout+result.stderr)
+        self.assertFalse(list(self.base.glob('proxy.*')))
+        self.assertFalse((self.base / 'request').exists())
+        result = fetch({'proxy':'http://evil.example:80','credentials':''})
+        self.assertNotEqual(result.returncode, 0)
+        result = fetch({})
+        self.assertNotEqual(result.returncode, 0, 'active service must never silently fall back to direct')
+        self.script.write_text(source.replace('service_active() { return 0; }','service_active() { return 1; }'))
+        result = fetch({})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('noproxy = "*"', capture.read_text())
+
+    @unittest.skipUnless(os.environ.get('MCLASH_TEST_CORE'), 'Set MCLASH_TEST_CORE for real proxy integration')
+    def test_subscription_through_authenticated_core_and_redirects(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == '/redirect':
+                    self.send_response(302)
+                    self.send_header('Location', '/subscription')
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header('subscription-userinfo', 'total=100')
+                    self.end_headers()
+                    self.wfile.write(b'proxies: []\n')
+            def log_message(self, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        credential = 'fixture:p"a\\ss'
+        runtime = self.base / 'runtime'
+        runtime.mkdir()
+        config = runtime / 'runtime.yaml'
+        config.write_text('mixed-port: %s\nbind-address: 127.0.0.1\nauthentication: [%s]\nmode: rule\nproxies: []\nrules: ["MATCH,DIRECT"]\n' % (port, json.dumps(credential)))
+        core = subprocess.Popen([os.environ['MCLASH_TEST_CORE'], '-d', str(runtime), '-f', str(config)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def stop_core():
+            if core.poll() is None:
+                core.terminate()
+                core.wait(timeout=10)
+        self.addCleanup(stop_core)
+        for _ in range(100):
+            try:
+                with socket.create_connection(('127.0.0.1', port), timeout=.1):
+                    break
+            except OSError:
+                time.sleep(.05)
+        else:
+            self.fail('Test core did not listen')
+        fakebin = self.base / 'bin'
+        fakebin.mkdir()
+        parser = fakebin / 'jsonfilter'
+        parser.write_text('''#!/usr/bin/python3
+import json, sys
+a=sys.argv[1:]
+print(json.load(open(a[a.index('-i')+1])).get(a[a.index('-e')+1][2:], ''))
+''')
+        parser.chmod(0o755)
+        source = self.script.read_text().replace(str(self.base/'curl'), '/usr/bin/curl')
+        source = source.replace('ACTION="$1"', 'service_active() { return 0; }\nrunning() { return 0; }\nACTION="$1"')
+        self.script.write_text(source)
+        for index, scheme in enumerate(['socks5h', 'http']):
+            request_id = f'{index:032x}'
+            upload = self.base / ('request.' + request_id)
+            upload.write_text(json.dumps({'url': f'http://127.0.0.1:{server.server_port}/redirect',
+                                          'proxy': f'{scheme}://127.0.0.1:{port}', 'credentials': credential}))
+            result = subprocess.run(['busybox', 'ash', str(self.script), 'fetch-subscription', request_id], capture_output=True, text=True,
+                                    env=dict(os.environ, PATH=str(fakebin)+':'+os.environ['PATH']))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(upload.exists())
+            self.assertIn('proxies: []', result.stdout)
+            self.assertIn('total=100', result.stdout)
+            self.assertNotIn('fixture', result.stderr)
+        stop_core()
+        (self.base / 'url').write_text('http://127.0.0.1:%s/subscription' % server.server_port)
+        (self.base / 'request').write_text(json.dumps({'proxy': 'socks5h://127.0.0.1:%s' % port, 'credentials': credential}))
+        result = subprocess.run(['busybox', 'ash', str(self.script), 'fetch-subscription'], capture_output=True, text=True,
+                                env=dict(os.environ, PATH=str(fakebin)+':'+os.environ['PATH']))
+        self.assertNotEqual(result.returncode, 0, 'Proxy failure must not fall back to direct')
 
     def test_subscription_usage_uses_final_headers_and_cleans_up(self):
         (self.base/'url').write_text('https://example.org/subscription')
@@ -185,6 +326,152 @@ printf '%s|%s' "$MCLASH_DNS_ACTIVE" "$MCLASH_DNS_HOST"
         self.assertNotEqual(self.run_command('save').returncode, 0)
         self.assertEqual(self.config.read_text(), 'valid old config\n')
 
+    def test_versioned_save_rejects_stale_overwrite(self):
+        first_read = self.run_command('read-config-versioned')
+        self.assertEqual(first_read.returncode, 0, first_read.stderr)
+        v1, body1 = first_read.stdout.split('\n', 1)
+        self.assertEqual(len(v1), 64)
+        self.assertEqual(body1, 'valid old config\n')
+        # Page 1 saves from v1 -> succeeds and advances version to v2.
+        self.upload.write_text(f'# Mclash base-version: {v1}\nvalid page1 config\n')
+        res1 = self.run_command('save')
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        self.assertEqual(self.config.read_text(), 'valid page1 config\n')
+        # Page 2 tries to save stale v1 -> rejected, page 1 preserved!
+        self.upload.write_text(f'# Mclash base-version: {v1}\nvalid page2 stale\n')
+        res2 = self.run_command('save')
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn('modified elsewhere', res2.stderr)
+        self.assertEqual(self.config.read_text(), 'valid page1 config\n')
+        # Invalid version format rejected.
+        self.upload.write_text('# Mclash base-version: bad!\nvalid bad\n')
+        res_bad = self.run_command('save')
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn('Invalid configuration version', res_bad.stderr)
+        self.assertEqual(self.config.read_text(), 'valid page1 config\n')
+        # Re-read v2 and save -> succeeds.
+        v2 = self.run_command('read-config-versioned').stdout.split('\n', 1)[0]
+        self.assertNotEqual(v1, v2)
+        self.upload.write_text(f'# Mclash base-version: {v2}\nvalid page2 fresh\n')
+        self.assertEqual(self.run_command('save').returncode, 0)
+        self.assertEqual(self.config.read_text(), 'valid page2 fresh\n')
+
+    def test_operation_cleanup_isolation(self):
+        # Reproduce: upload A -> validate -> save A.
+        self.upload.write_text('valid uploaded A\n')
+        req = self.base / 'request'
+        url = self.base / 'url'
+        dom = self.base / 'domains.request.json'
+        req.write_text('{"op":"proxies"}')
+        url.write_text('https://example.org/sub')
+        dom.write_text('{"domains":[]}')
+        # validate must not remove upload A or any other operation's request files.
+        val = self.run_command('validate')
+        self.assertEqual(val.returncode, 0, val.stderr)
+        self.assertTrue(self.upload.exists())
+        self.assertTrue(req.exists())
+        self.assertTrue(url.exists())
+        self.assertTrue(dom.exists())
+        # save A must consume only upload A and leave req/url/dom intact.
+        saved = self.run_command('save')
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertEqual(self.config.read_text(), 'valid uploaded A\n')
+        self.assertFalse(self.upload.exists())
+        self.assertTrue(req.exists())
+        self.assertTrue(url.exists())
+        self.assertTrue(dom.exists())
+        # resolve-domains must leave upload and url intact.
+        self.upload.write_text('valid uploaded B\n')
+        resolver = self.base / 'noop-resolve'
+        resolver.write_text('#!/bin/sh\nprintf "{}"\n')
+        resolver.chmod(0o755)
+        orig = self.script.read_text()
+        self.script.write_text(orig.replace('/usr/libexec/mclash-resolve', str(resolver)))
+        self.assertEqual(self.run_command('resolve-domains').returncode, 0)
+        self.assertTrue(self.upload.exists())
+        self.assertTrue(url.exists())
+        self.assertFalse(dom.exists())
+        self.script.write_text(orig)
+        # Failed fetch-subscription must not delete upload B.
+        (self.base / 'fail-fetch').write_text('1')
+        self.assertNotEqual(self.run_command('fetch-subscription').returncode, 0)
+        (self.base / 'fail-fetch').unlink()
+        self.assertTrue(self.upload.exists())
+        # Retry save B succeeds cleanly.
+        self.assertEqual(self.run_command('save').returncode, 0)
+        self.assertEqual(self.config.read_text(), 'valid uploaded B\n')
+        self.assertFalse(self.upload.exists())
+
+    @unittest.skipUnless(os.environ.get('MCLASH_TEST_CORE'), 'Set MCLASH_TEST_CORE for real proxy integration')
+    def test_subscription_uses_non_default_loopback_bind_address(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('subscription-userinfo', 'total=200')
+                self.end_headers()
+                self.wfile.write(b'proxies: []\n')
+            def log_message(self, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.2', 0))
+            port = sock.getsockname()[1]
+        credential = 'subuser:p"a\\ss'
+        runtime = self.base / 'runtime'
+        runtime.mkdir(exist_ok=True)
+        config = runtime / 'runtime.yaml'
+        config.write_text('mixed-port: %s\nbind-address: 127.0.0.2\nallow-lan: true\nauthentication: [%s]\nmode: rule\nproxies: []\nrules: ["MATCH,DIRECT"]\n' % (port, json.dumps(credential)))
+        core = subprocess.Popen([os.environ['MCLASH_TEST_CORE'], '-d', str(runtime), '-f', str(config)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def stop_core():
+            if core.poll() is None:
+                core.terminate()
+                core.wait(timeout=10)
+        self.addCleanup(stop_core)
+        for _ in range(100):
+            try:
+                with socket.create_connection(('127.0.0.2', port), timeout=.1):
+                    break
+            except OSError:
+                time.sleep(.05)
+        else:
+            self.fail('Test core did not listen on 127.0.0.2')
+        fakebin = self.base / 'bin2'
+        fakebin.mkdir()
+        parser = fakebin / 'jsonfilter'
+        parser.write_text('''#!/usr/bin/python3
+import json, sys
+a=sys.argv[1:]
+print(json.load(open(a[a.index('-i')+1])).get(a[a.index('-e')+1][2:], ''))
+''')
+        parser.chmod(0o755)
+        source = self.script.read_text().replace(str(self.base/'curl'), '/usr/bin/curl')
+        source = source.replace('ACTION="$1"', 'service_active() { return 0; }\nrunning() { return 0; }\nACTION="$1"')
+        self.script.write_text(source)
+        for scheme in ['socks5h', 'http']:
+            (self.base / 'url').write_text('http://127.0.0.1:%s/sub' % server.server_port)
+            (self.base / 'request').write_text(json.dumps({'proxy': '%s://127.0.0.2:%s' % (scheme, port), 'credentials': credential}))
+            res = subprocess.run(['busybox', 'ash', str(self.script), 'fetch-subscription'], capture_output=True, text=True,
+                                 env=dict(os.environ, PATH=str(fakebin)+':'+os.environ['PATH']))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn('proxies: []', res.stdout)
+            self.assertIn('total=200', res.stdout)
+        # Non-local proxy endpoints remain rejected.
+        (self.base / 'url').write_text('http://127.0.0.1:%s/sub' % server.server_port)
+        (self.base / 'request').write_text(json.dumps({'proxy': 'http://198.51.100.1:%s' % port, 'credentials': credential}))
+        bad = subprocess.run(['busybox', 'ash', str(self.script), 'fetch-subscription'], capture_output=True, text=True,
+                             env=dict(os.environ, PATH=str(fakebin)+':'+os.environ['PATH']))
+        self.assertNotEqual(bad.returncode, 0)
+        # Stopped core must not silently fall back to direct.
+        stop_core()
+        (self.base / 'url').write_text('http://127.0.0.1:%s/sub' % server.server_port)
+        (self.base / 'request').write_text(json.dumps({'proxy': 'socks5h://127.0.0.2:%s' % port, 'credentials': credential}))
+        down = subprocess.run(['busybox', 'ash', str(self.script), 'fetch-subscription'], capture_output=True, text=True,
+                              env=dict(os.environ, PATH=str(fakebin)+':'+os.environ['PATH']))
+        self.assertNotEqual(down.returncode, 0)
+
     def test_logs_only_include_this_service(self):
         directory = self.base / 'logs'; directory.mkdir()
         (directory / 'mihomo.log').write_text('core started\n')
@@ -239,8 +526,9 @@ printf '%s|%s' "$MCLASH_DNS_ACTIVE" "$MCLASH_DNS_HOST"
     def test_subscription_and_validation_without_system_timeout(self):
         fakebin = self.base / 'minimal-bin'
         fakebin.mkdir()
-        for name in ['sleep', 'mkdir', 'rmdir', 'date', 'stat', 'cat', 'wc', 'tr', 'mktemp', 'rm', 'mv', 'awk', 'grep', 'head']:
+        for name in ['sleep', 'mkdir', 'rmdir', 'date', 'stat', 'cat', 'wc', 'tr', 'mktemp', 'rm', 'mv', 'awk', 'grep', 'head', 'sed']:
             (fakebin / name).symlink_to('/usr/bin/busybox')
+        (fakebin / 'flock').symlink_to(shutil.which('flock'))
         env = dict(os.environ, PATH=str(fakebin))
         missing = subprocess.run(['/bin/sh', '-c', 'command -v timeout'], env=env,
                                  capture_output=True, text=True)
@@ -255,8 +543,27 @@ printf '%s|%s' "$MCLASH_DNS_ACTIVE" "$MCLASH_DNS_HOST"
 
     def test_abandoned_lock_recovers(self):
         self.lock.mkdir(); (self.lock/'owner').write_text('99999999 0 fetch-subscription\n')
+        self.lock.with_suffix('.lock.recover').mkdir()
         (self.base/'url').write_text('https://example.org/test')
         self.assertEqual(self.run_command('fetch-subscription').returncode,0)
+        self.assertFalse(self.lock.exists())
+
+    def test_recovery_guard_releases_on_process_exit(self):
+        self.lock.mkdir()
+        (self.lock / 'owner').write_text('99999999 0 save\n')
+        guard = Path(str(self.lock) + '.guard')
+        holder = subprocess.Popen(
+            ['flock', str(guard), 'sh', '-c', 'echo ready; exec sleep 30'],
+            stdout=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(holder.stdout.close)
+        try:
+            self.assertEqual(holder.stdout.readline(), 'ready\n')
+            self.assertNotEqual(self.run_command('disable').returncode, 0)
+        finally:
+            os.killpg(holder.pid, 9)
+            holder.wait(timeout=5)
+        result = self.run_command('disable')
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.lock.exists())
 
     def test_ownerless_lock_recovers_without_stat(self):
@@ -314,6 +621,16 @@ printf '%s|%s' "$MCLASH_DNS_ACTIVE" "$MCLASH_DNS_HOST"
                                 env=dict(os.environ,PATH=str(fakebin)+':'+os.environ['PATH']))
         self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stdout,'Operation completed\n')
         self.assertGreaterEqual(int(counter.read_text()),3);self.assertEqual(self.calls.read_text(),'stop\n')
+
+    def test_stop_and_restart_report_init_cleanup_failure(self):
+        message = 'Stop failed: capture or controller cleanup is incomplete'
+        (self.base / 'init').write_text(f'#!/bin/sh\necho "{message}" >&2\nexit 1\n')
+        for action in ('stop', 'restart'):
+            with self.subTest(action=action):
+                result = self.run_command(action)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(result.stderr.strip(), message)
 
     def test_lock_and_unknown_commands(self):
         self.lock.mkdir()

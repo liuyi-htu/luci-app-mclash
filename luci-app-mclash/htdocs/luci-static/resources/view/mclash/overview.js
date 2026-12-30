@@ -13,12 +13,18 @@
 'require mclash.probe as probe';
 'require mclash.i18n as i18n';
 
-function command(action) {
-	return fs.exec('/usr/libexec/mclash-ui', [action]).then(function(res) {
+function command(action, id) {
+	return fs.exec('/usr/libexec/mclash-ui', id ? [action, id] : [action]).then(function(res) {
 		if (res.code !== 0)
 			throw new Error(_((res.stderr || 'Operation failed').trim(), 'mclash'));
 		return res.stdout || '';
 	});
+}
+
+function submitRequest(action, path, text) {
+	var bytes = crypto.getRandomValues(new Uint8Array(16));
+	var id = Array.from(bytes, function(byte) { return byte.toString(16).padStart(2, '0'); }).join('');
+	return fs.write(path + '.' + id, text, 384).then(function() { return command(action, id); });
 }
 
 return view.extend({
@@ -26,28 +32,34 @@ return view.extend({
 	handleSaveApply: null,
 	handleReset: null,
 	load: function() {
-		return Promise.all([command('status'), command('read-config'), command('devices').catch(function() { return '{"devices":[]}'; }), rpc.declare({object:'luci-rpc',method:'getHostHints',expect:{'':{}}})().catch(function() { return {}; }), command('read-runtime')]);
+		return Promise.all([command('status'), command('read-config-versioned'), command('devices').catch(function() { return '{"devices":[]}'; }), rpc.declare({object:'luci-rpc',method:'getHostHints',expect:{'':{}}})().catch(function() { return {}; }), command('read-runtime')]);
 	},
 	render: function(data) {
-		var runtimeContent = data[4] || data[1], runtimeNetwork;
-		var state, busy = false, stopArmed = false, buttons = [], apiQueue = Promise.resolve();
+		function parseVersionedConfig(raw) {
+			var nl = String(raw || '').indexOf('\n');
+			if (nl > 0) {
+				var head = raw.slice(0, nl).trim();
+				if (head === 'missing' || /^[0-9a-f]{64}$/.test(head)) return {version: head, content: raw.slice(nl + 1)};
+			}
+			return {version: '', content: raw || ''};
+		}
+		var loadedConfig = parseVersionedConfig(data[1]);
+		var runtimeContent = data[4] || loadedConfig.content, runtimeNetwork;
+		var state, busy = false, stopArmed = false, buttons = [], apiQueue = Promise.resolve(), lastSubscriptionChanges = null;
 		var networkOptions, networkTiles = [];
-		try { networkOptions = overrides.call('summary', data[1]).network; } catch (_) {}
+		try { networkOptions = overrides.call('summary', loadedConfig.content).network; } catch (_) {}
 		networkOptions = networkOptions || {mode: 'none', interfaces: ['br-lan'], lan: true, access: [], router: true, ipv6: false, stack: 'mixed'};
 		runtimeNetwork = overrides.call('summary', runtimeContent).network || networkOptions;
 		var running = E('strong'), version = E('strong');
-		var editor = {value: data[1]};
+		var editor = {value: loadedConfig.content, version: loadedConfig.version};
 		function previewText(text) {
-			var namePrefix = '# Mclash OpenWrt subscription-names: ';
-			return overrides.call('formatNodes', text).split('\n').map(function(line) {
-				if (line.indexOf(namePrefix) !== 0) return line;
-				try {
-					var names = JSON.parse(line.slice(namePrefix.length));
-					if (Array.isArray(names)) return namePrefix + JSON.stringify(names.map(function(name, index) { return (index + 1) + '-' + name; }));
-					if (typeof names === 'string') return namePrefix + JSON.stringify('1-' + names);
-				} catch (_) {}
-				return line;
-			}).filter(function(line) { return !/^# Mclash (?:chain-settings:|node-chain(?:s?:|\s)|OpenWrt (?:subscription-(?:prefixes|usage|cache|resolve-domains):|controller:|access-rules:))/.test(line); }).join('\n');
+			var lines = overrides.call('formatNodes', text).split('\n'), host = '""';
+			lines.some(function(line) {
+				var match = /^# Mclash (?:VMess )?HTTP\/WS Host: (.*)$/.exec(line);
+				if (!match) return false;
+				host = match[1]; return true;
+			});
+			return ['# Mclash VMess HTTP/WS Host: ' + host].concat(lines.filter(function(line) { return !/^# Mclash /.test(line); })).join('\n');
 		}
 		var preview = E('pre', {'class': 'mclash-log mclash-config-preview', 'tabindex': '0'}, [previewText(runtimeContent)]);
 		var logs = E('pre', {'class': 'mclash-log'}, [_('Click Refresh logs to read the logs.', 'mclash')]);
@@ -107,9 +119,11 @@ return view.extend({
 		}); });
 		serviceButton.setAttribute('aria-label',_('Start / stop', 'mclash'));
 		function refreshPreview() {
-			return command('read-config').then(function(text) {
-				editor.value = text;
-				networkOptions = overrides.call('summary', text).network || networkOptions;
+			return command('read-config-versioned').then(function(raw) {
+				var parsed = parseVersionedConfig(raw);
+				editor.value = parsed.content;
+				editor.version = parsed.version;
+				networkOptions = overrides.call('summary', parsed.content).network || networkOptions;
 				return command('read-runtime');
 			}).then(function(text) {
 				runtimeContent = text;
@@ -131,15 +145,21 @@ return view.extend({
 				if (state.transition) throw new Error(_('Service is starting or exiting; wait before saving', 'mclash'));
 			});
 		}
-		function persist(text, nextNetwork) {
+		function requireVersion(version) {
+			if (editor.version !== version) throw new Error(_('Configuration was modified elsewhere; reload and retry', 'mclash'));
+		}
+		function persist(text, nextNetwork, version) {
+			if (version === undefined) version = editor.version;
 			return requireEditable().then(function() {
+				requireVersion(version);
 				if (nextNetwork || networkOptions.mode !== 'none' || text.indexOf('# Mclash OpenWrt capture: ') >= 0) {
 					text = overrides.call('network', text, nextNetwork || networkOptions);
 				}
 				if (!text.trim()) throw new Error(_('The configuration must not be empty', 'mclash'));
 				if (new Blob([text]).size > 8388608) throw new Error(_('The configuration must not exceed 8 MiB', 'mclash'));
-				return fs.write('/etc/mclash/config.upload.yaml', text, 384);
-			}).then(function() { return command('save'); }).then(function(message) {
+				if (!version) throw new Error(_('Failed to read configuration', 'mclash'));
+				return submitRequest('save', '/etc/mclash/config.upload.yaml', '# Mclash base-version: ' + version + '\n' + text);
+			}).then(function(message) {
 				editor.value = text;
 				if (nextNetwork) networkOptions = nextNetwork;
 				if (manager) manager.refresh();
@@ -153,8 +173,8 @@ return view.extend({
 				var meta = overrides.call('summary', content);
 				var match = /^(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::\]):([0-9]+)$/.exec(meta.controller);
 				if (!match) throw new Error(_('Enable a local HTTP controller in the configuration.', 'mclash'));
-				return fs.write('/etc/mclash/api.request.json', JSON.stringify(Object.assign({}, params, {op: op, port: Number(match[1]), secret: String(meta.secret)})), 384);
-			}).then(function() { return command('api'); }).then(function(raw) { return raw.trim() ? JSON.parse(raw) : {}; });
+				return submitRequest('api', '/etc/mclash/api.request.json', JSON.stringify(Object.assign({}, params, {op: op, port: Number(match[1]), secret: String(meta.secret)})));
+			}).then(function(raw) { return raw.trim() ? JSON.parse(raw) : {}; });
 			apiQueue = pending;
 			return pending;
 		}
@@ -163,6 +183,7 @@ return view.extend({
 			try { return line ? JSON.parse(line.slice(prefix.length)) : fallback; } catch (_) { return fallback; }
 		}
 		function subscriptionDialog() {
+			var version = editor.version;
 			var urlPrefix = '# Mclash OpenWrt subscription-urls: ', namePrefix = '# Mclash OpenWrt subscription-names: ';
 			var tagPrefix = '# Mclash OpenWrt subscription-prefixes: ', usagePrefix = '# Mclash OpenWrt subscription-usage: ';
 			var resolvePrefix = '# Mclash OpenWrt subscription-resolve-domains: ', cachePrefix = '# Mclash OpenWrt subscription-cache: ';
@@ -186,28 +207,40 @@ return view.extend({
 					context = overrides.call('summary', content);
 					var match = /:([0-9]+)$/.exec(context.controller), request = {domains:domains};
 					if (match) request.controller = {port:Number(match[1]),secret:String(context.secret || '')};
-					return fs.write('/etc/mclash/domains.request.json', JSON.stringify(request), 384);
-				}).then(function() { return command('resolve-domains'); }).then(function(raw) {
+					return submitRequest('resolve-domains', '/etc/mclash/domains.request.json', JSON.stringify(request));
+				}).then(function(raw) {
 					return overrides.call('resolveNodes', source, {addresses:JSON.parse(raw),fakeIpRanges:context.fakeIpRanges || []});
 				});
 			}
 			function saveAirports(next, sources, allowEmpty, refreshPrefixes) {
-				var originals = (sources || retainedSources()).map(function(source) { return overrides.call('nodeSource', source); });
-				var currentSources = sources ? overrides.call('subscriptionSources', editor.value, {count:entries.length,prefixes:entries.map(function(e) { return e.prefix; })}) : [];
+				requireVersion(version);
+				var previousProfile = editor.value;
+				if (!next.length && entries.length) {
+					var reset = overrides.call('resetSubscription', editor.value, {template:template.text});
+					return persist(reset, overrides.call('summary', reset).network, version).then(function() { lastSubscriptionChanges = null; subscriptionDialog(); });
+				}
+				var originals = sources ? sources.map(function(source) { return overrides.call('nodeSource', source); }) : metadata(cachePrefix, []);
+				var currentSources;
 				var working = [], chain = Promise.resolve();
 				if (sources) originals.forEach(function(source, index) {
 					chain = chain.then(function() {
 						if (!next[index].resolveDomains) return source;
 						var previous = entries.findIndex(function(e) { return e.prefix === next[index].prefix && e.url === next[index].url && e.resolveDomains; });
-						if (previous >= 0 && (refreshPrefixes || []).indexOf(next[index].prefix) < 0) return currentSources[previous];
+						if (previous >= 0 && (refreshPrefixes || []).indexOf(next[index].prefix) < 0) {
+							if (!currentSources) currentSources = overrides.call('subscriptionSources', previousProfile, {count:entries.length,prefixes:entries.map(function(e) { return e.prefix; })});
+							return currentSources[previous];
+						}
 						return resolveSource(source);
 					}).then(function(converted) { working.push(converted); });
 				});
 				return chain.then(function() {
-					var content = sources ? overrides.call('subscription', editor.value, {template: template.text, sources: working, prefixes: next.map(function(e) { return e.prefix; }), refresh: overrides.call('summary', editor.value).groups.length > 0, allowEmpty: allowEmpty === true || !next.length}) : editor.value;
+					requireVersion(version);
+					var content = sources ? overrides.call('subscription', editor.value, {template: template.text, sources: working, prefixes: next.map(function(e) { return e.prefix; }), refresh: entries.length > 0, allowEmpty: allowEmpty === true || !next.length}) : editor.value;
+					var nextNetwork = !entries.length ? overrides.call('summary', content).network : undefined;
+					var changes = sources ? overrides.call('subscriptionChanges',previousProfile,{after:content}) : null;
 					content = content.split('\n').filter(function(line) { return ![urlPrefix, namePrefix, tagPrefix, usagePrefix, resolvePrefix, cachePrefix].some(function(prefix) { return line.indexOf(prefix) === 0; }); }).join('\n');
-					var cache = next.some(function(e) { return e.resolveDomains; }) ? cachePrefix + JSON.stringify(originals) + '\n' : '';
-					return persist(cache + resolvePrefix + JSON.stringify(next.map(function(e) { return e.resolveDomains === true; })) + '\n' + namePrefix + JSON.stringify(next.map(function(e) { return e.name; })) + '\n' + urlPrefix + JSON.stringify(next.map(function(e) { return e.url; })) + '\n' + tagPrefix + JSON.stringify(next.map(function(e) { return e.prefix; })) + '\n' + usagePrefix + JSON.stringify(next.map(function(e) { return e.usage; })) + '\n' + content);
+					var cache = next.some(function(e) { return e.resolveDomains; }) && Array.isArray(originals) && originals.length === next.length ? cachePrefix + JSON.stringify(originals) + '\n' : '';
+					return persist(cache + resolvePrefix + JSON.stringify(next.map(function(e) { return e.resolveDomains === true; })) + '\n' + namePrefix + JSON.stringify(next.map(function(e) { return e.name; })) + '\n' + urlPrefix + JSON.stringify(next.map(function(e) { return e.url; })) + '\n' + tagPrefix + JSON.stringify(next.map(function(e) { return e.prefix; })) + '\n' + usagePrefix + JSON.stringify(next.map(function(e) { return e.usage; })) + '\n' + content, nextNetwork, version).then(function(message) { if (changes) lastSubscriptionChanges = changes; return message; });
 				}).then(function() { subscriptionDialog(); });
 			}
 			function readUsage(content) {
@@ -222,7 +255,13 @@ return view.extend({
 			}
 			function fetchAirport(entry) {
 				if (cancelled) return Promise.reject(new Error(_('Subscription fetch cancelled', 'mclash')));
-				return fs.write('/etc/mclash/subscription.url', entry.url, 384).then(function() { return command('fetch-subscription'); }).then(function(content) {
+				return command('status').then(function(raw) {
+					var state = JSON.parse(raw);
+					if (!state.active) return {};
+					return command('read-runtime').then(function(content) { return overrides.call('subscriptionProxy', content); });
+				}).then(function(request) {
+					return submitRequest('fetch-subscription', '/etc/mclash/api.request.json', JSON.stringify(Object.assign(request, {url:entry.url})));
+				}).then(function(content) {
 					entry.usage = readUsage(content); return content;
 				});
 			}
@@ -232,6 +271,19 @@ return view.extend({
 				return requireEditable().then(function() {
 					var next = entries.map(function(e) { return Object.assign({}, e); }), sources = retainedSources();
 					return fetchAirport(next[index]).then(function(content) { sources[index] = content; if (cancelled) throw new Error(_('Subscription fetch cancelled', 'mclash')); return saveAirports(next, sources, false, [next[index].prefix]); });
+				}).finally(function() { pulling = false; });
+			}
+			function updateAllAirports() {
+				if (pulling) return Promise.resolve();
+				requireVersion(version);
+				pulling = true; cancelled = false;
+				var next = entries.map(function(entry) { return Object.assign({}, entry); });
+				var sources = [];
+				return next.reduce(function(pending, entry) {
+					return pending.then(function() { return fetchAirport(entry); }).then(function(content) { sources.push(content); });
+				}, requireEditable()).then(function() {
+					if (cancelled) throw new Error(_('Subscription fetch cancelled', 'mclash'));
+					return saveAirports(next, sources, false, next.map(function(entry) { return entry.prefix; }));
 				}).finally(function() { pulling = false; });
 			}
 			function editAirport(index) {
@@ -279,13 +331,27 @@ return view.extend({
 				index ? button('↑', function() { return moveAirport(index, -1); }) : '',
 				index < entries.length - 1 ? button('↓', function() { return moveAirport(index, 1); }) : '',
 				button(_('Update', 'mclash'), function() { return updateAirport(index); }, 'cbi-button-save'),
-				button(_('Delete', 'mclash'), function() { var next = entries.slice(), sources = retainedSources(); next.splice(index, 1); sources.splice(index, 1); return saveAirports(next, sources, true); }, 'cbi-button-negative')
+					button(_('Delete', 'mclash'), function() {
+						if (entries.length === 1) {
+							ui.showModal(_('Delete subscription configuration', 'mclash'), [E('p', {}, [_('Delete the last subscription and reset profile defaults?', 'mclash')]), E('div', {'class':'right'}, [E('button', {'class':'btn mclash-button','click':subscriptionDialog}, [_('Cancel', 'mclash')]), button(_('Confirm deletion', 'mclash'), function() { return saveAirports([], [], true); }, 'cbi-button-negative')])]);
+							return;
+						}
+						var next = entries.slice(), sources = retainedSources(); next.splice(index, 1); sources.splice(index, 1); return saveAirports(next, sources, true);
+					}, 'cbi-button-negative')
 			]); });
 			ui.showModal(_('Subscriptions', 'mclash'), [E('div', {'class': 'mclash-modal-scroll', 'style': 'max-height:65vh;overflow:auto'}, rows), E('div', {'class': 'mclash-actions'}, [
 				button(_('Add subscription', 'mclash'), function() { editAirport(null); }),
+				entries.length > 1 ? button(_('Update all subscriptions', 'mclash'), updateAllAirports) : E('span'),
+				lastSubscriptionChanges ? E('button', {'class':'btn mclash-button',click:function() {
+					var sections = [['added',_('Added', 'mclash')],['changed',_('Changed', 'mclash')],['deleted',_('Deleted', 'mclash')]].map(function(item) {
+						var names = lastSubscriptionChanges[item[0]] || [];
+						return E('div',{},[E('h4',{},[item[1]+' ('+names.length+')']),E('ul',{},names.map(function(name){return E('li',{},[name]);}))]);
+					});
+					ui.showModal(_('Subscription changes', 'mclash'),[E('div',{'class':'mclash-modal-scroll',style:'max-height:65vh;overflow:auto'},sections),E('button',{'class':'btn mclash-button',click:subscriptionDialog},[_('Back', 'mclash')])]);
+				}},[_('Changes', 'mclash')]) : E('span'),
 				E('button', {'class': 'btn mclash-button', 'click': ui.hideModal}, [_('Close', 'mclash')])])]);
 		}
-		var manager = management.render(function() { return editor.value; }, persist, function() { return refreshPreview().then(refresh).then(function() { return state.transition; }); });
+		var manager = management.render(function() { return editor.value; }, persist, function() { return refreshPreview().then(refresh).then(function() { return state.transition; }); }, function() { return editor.version; });
 		var proxyView = proxy.render(function() { return overrides.call('summary', runtimeContent); }, function() { return state.running; });
 		function statusCard(title, icon, color, value, activate) {
 			return E('button',{'type':'button','class':'mclash-status-card','aria-label':title,'click':activate},[
@@ -352,9 +418,10 @@ return view.extend({
 			node.value = value; return node;
 		}
 		function editSetting(title, control, save) {
+			var version = editor.version;
 			ui.showModal(title, [E('div', {'class':'mclash-dialog-control'}, [control]), E('div', {'class':'right'}, [
 				E('button', {'class':'btn mclash-button', 'click':ui.hideModal}, [_('Cancel', 'mclash')]), ' ',
-				button(_('Save', 'mclash'), function() { return save().then(function(message) { ui.hideModal(); return message; }); }, 'cbi-button-save')
+				button(_('Save', 'mclash'), function() { requireVersion(version); return save().then(function(message) { ui.hideModal(); return message; }); }, 'cbi-button-save')
 			])]);
 		}
 		function captureActive(field) {
@@ -389,32 +456,33 @@ return view.extend({
 				});
 				(networkOptions.access || []).forEach(function(ip) { if (!choices[ip]) choices[ip] = ip; });
 				var summary = overrides.call('summary', editor.value), nodeNames = summary.nodes || [];
-				function addRow(source, target) {
+				function addRow(source, target, sourceRules) {
 					var combo = new ui.Combobox(source || '', choices, {sort:true,dropdown_items:8,custom_placeholder:_('IP / CIDR / IPv4 range', 'mclash'),select_placeholder:_('Select a device or enter a range', 'mclash')});
 					var address = combo.render(); address.setAttribute('aria-label', _('Source IP / range', 'mclash'));
-					var mode = optionSelect([['default',_('Default', 'mclash')],['node',_('Global via node', 'mclash')]], target ? 'node' : 'default');
+					var mode = optionSelect([['default',_('Default', 'mclash')],['node',_('Global via node', 'mclash')],['rules',_('Source rules', 'mclash')]], sourceRules ? 'rules' : target ? 'node' : 'default');
 					mode.setAttribute('aria-label', _('Routing policy', 'mclash'));
 					var values = [['',_('Select a node', 'mclash')]].concat(nodeNames.map(function(name) { return [name,name]; }));
 					if (target && nodeNames.indexOf(target) < 0) values.push([target,target + ' (' + _('Unavailable', 'mclash') + ')']);
 					var node = optionSelect(values, target || ''); node.setAttribute('aria-label', _('Proxy node', 'mclash')); node.style.maxWidth = '100%'; node.style.display = mode.value === 'node' ? '' : 'none';
-					mode.addEventListener('change', function() { node.style.display = mode.value === 'node' ? '' : 'none'; });
-					var row = {combo:combo, mode:mode, node:node};
+					var ruleInput = E('textarea',{'class':'cbi-input-textarea mclash-lines','rows':5,'aria-label':_('Source rules', 'mclash'),'style':'flex-basis:100%'});
+					ruleInput.value = (sourceRules || ['MATCH,DIRECT']).join('\n');
+					function showPolicy() { node.style.display = mode.value === 'node' ? '' : 'none'; ruleInput.style.display = mode.value === 'rules' ? '' : 'none'; }
+					mode.addEventListener('change', showPolicy);showPolicy();
+					var row = {combo:combo, mode:mode, node:node, rules:ruleInput};
 					var remove = E('button', {'type':'button','class':'btn mclash-button cbi-button-negative','click':function() { rows.splice(rows.indexOf(row),1); list.removeChild(row.element); }}, [_('Delete', 'mclash')]);
-					row.element = E('div', {'class':'mclash-access-row','style':'display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px'}, [E('div',{'style':'flex:1;min-width:180px'},[address]),mode,node,remove]);
+					row.element = E('div', {'class':'mclash-access-row','style':'display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px'}, [E('div',{'style':'flex:1;min-width:180px'},[address]),mode,node,remove,ruleInput]);
 					rows.push(row); list.appendChild(row.element);
 				}
-				(networkOptions.access || []).forEach(function(ip) { addRow(ip,(networkOptions.accessPolicies || {})[ip]); });
+				(networkOptions.access || []).forEach(function(ip) { addRow(ip,(networkOptions.accessPolicies || {})[ip],(networkOptions.accessSubRules || {})[ip]); });
 				var add = E('button',{'type':'button','class':'btn mclash-button','click':function() { addRow('',''); }},[_('Add IP / range', 'mclash')]);
 				editSetting(label,E('div',{},[
 					E('div',{'class':'mclash-device-options'},options.map(function(item) { return E('label',{},[item.box,' ',item.label]); })),
 					E('h3',{'class':'mclash-category-title','style':'margin-top:18px'},[_('Access control', 'mclash')]),
-					E('p',{},[_('When Proxy LAN devices is disabled, only the listed IPs / ranges are captured. Other devices connect directly. When enabled, all devices on the selected LAN interfaces are captured.', 'mclash')]),
-					E('p',{},[_('Default follows existing rules. Global via node sends all captured traffic from the source through the selected node. Specific-node entries take priority over default routing.', 'mclash')]),
 					list, add
 				]),function() {
 					var next = Object.assign({},networkOptions);
 					options.forEach(function(item) { next[item.field] = item.box.checked; });
-					next.access = []; var policies = Object.create(null);
+					next.access = []; var policies = Object.create(null), subRules = Object.create(null);
 					rows.forEach(function(row) {
 						var source = String(row.combo.getValue() || '').trim().toLowerCase();
 						if (!source) throw new Error(_('Select a source IP or enter a range', 'mclash'));
@@ -424,9 +492,16 @@ return view.extend({
 							if (!row.node.value) throw new Error(_('Select a node', 'mclash'));
 							policies[source] = row.node.value;
 						}
+						if (row.mode.value === 'rules') {
+							var rules = row.rules.value.split(/\r?\n/).map(function(line){return line.trim().replace(/^-\s+/, '');}).filter(Boolean);
+							if (!rules.length) throw new Error(_('Enter source rules', 'mclash'));
+							subRules[source] = rules;
+						}
 					});
 					delete next.accessPolicies;
 					if (Object.keys(policies).length) next.accessPolicies = policies;
+					delete next.accessSubRules;
+					if (Object.keys(subRules).length) next.accessSubRules = subRules;
 					return persist(editor.value,next);
 				});
 			},display());
@@ -438,11 +513,11 @@ return view.extend({
 		}
 		function captureTile() {
 			var label = _('Capture mode', 'mclash');
-			function display() { return networkOptions.mode === 'tun' ? 'TUN · ' + _({mixed:'Mixed stack',system:'System stack',gvisor:'gVisor'}[networkOptions.stack] || networkOptions.stack, 'mclash') : (networkOptions.mode === 'tproxy' ? 'TProxy' : _('Disable automatic capture', 'mclash')); }
+			function display() { return networkOptions.mode === 'tun' ? 'TUN · ' + ({mixed:'Mixed',system:'System',gvisor:'gVisor',mips:'MIPS'}[networkOptions.stack] || networkOptions.stack) : (networkOptions.mode === 'tproxy' ? 'TProxy' : _('Disable automatic capture', 'mclash')); }
 			var node = tile(label,'⇄',function() {
 				var mode = optionSelect([['none',_('Disable automatic capture', 'mclash')],['tun','TUN'],['tproxy','TProxy']],networkOptions.mode);
 				mode.setAttribute('aria-label',label);
-				var stack = optionSelect([['mixed',_('Mixed stack', 'mclash')],['system',_('System stack', 'mclash')],['gvisor','gVisor']],networkOptions.stack);
+				var stack = optionSelect([['mixed','Mixed'],['system','System'],['gvisor','gVisor'],['mips','MIPS']],networkOptions.stack);
 				stack.setAttribute('aria-label',_('TUN stack', 'mclash'));
 				var stackField = E('div',{'class':'mclash-modal-field'},[E('label',{'class':'mclash-modal-label'},[_('TUN stack', 'mclash')]),stack]);
 				function toggleStack() { stackField.style.display = mode.value === 'tun' ? '' : 'none'; }
@@ -470,8 +545,33 @@ return view.extend({
 			decorateTile(lanButton,_('LAN interfaces', 'mclash'),'▦',configuredValue(networkOptions.interfaces.join(', '),'interfaces'));
 			lanButton.className = 'btn mclash-button mclash-rule-tile' + (!captureActive('interfaces') ? ' mclash-inactive' : '');
 		});
+		function bootDelayTile() {
+			var label = _('Boot delay start', 'mclash');
+			function display() { return networkOptions.bootDelay > 0 ? networkOptions.bootDelay + ' s' : _('Disabled', 'mclash'); }
+			var node = tile(label,'◷',function() {
+				var enabled = E('input',{'type':'checkbox','aria-label':_('Enable boot delay start', 'mclash')});
+				enabled.checked = networkOptions.bootDelay > 0;
+				var seconds = E('input',{'class':'cbi-input-text','type':'number','min':'1','max':'3600','step':'1','value':String(networkOptions.bootDelay || 60),'placeholder':'60','aria-label':_('Delay time (s)', 'mclash'),'style':'flex:1'});
+				function toggleDelay() { seconds.disabled = !enabled.checked; }
+				enabled.addEventListener('change',toggleDelay); toggleDelay();
+				var delayField = E('div',{'class':'mclash-modal-field'},[E('label',{'class':'mclash-modal-label'},[_('Delay time (s)', 'mclash')]),E('div',{'class':'mclash-modal-control','style':'display:flex;align-items:center;gap:8px'},[seconds,E('span',{},['s'])])]);
+				editSetting(label,E('div',{},[E('div',{'class':'mclash-device-options','style':'margin-bottom:14px'},[E('label',{},[enabled,' ',_('Enable boot delay start', 'mclash')])]),delayField]),function() {
+					var next = Object.assign({},networkOptions);
+					if (enabled.checked) {
+						var raw = String(seconds.value || '').trim(), value = Number(raw);
+						if (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1 || value > 3600) {
+							return Promise.reject(new Error(_('Boot delay must be an integer between 1 and 3600 seconds', 'mclash')));
+						}
+						next.bootDelay = value;
+					} else delete next.bootDelay;
+					return persist(editor.value,next);
+				});
+			},display());
+			networkTiles.push(function() { decorateTile(node,label,'◷',display()); });
+			return node;
+		}
 		var settingsGrid = E('div',{'class':'mclash-rule-grid mclash-config-grid'},[
-			captureTile(), lanButton, scopeTile()
+			captureTile(), lanButton, scopeTile(), bootDelayTile()
 		]);
 		var settingsLayout = E('div',{'class':'mclash-settings-layout','data-settings-active':'basic'},[]);
 		var rulesLayout = E('div',{'class':'mclash-settings-layout','data-settings-active':'rules'},[]);

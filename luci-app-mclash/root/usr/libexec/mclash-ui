@@ -11,11 +11,55 @@ UPLOAD=/etc/mclash/config.upload.yaml
 LOCK=/var/lock/mclash-ui.lock
 CANDIDATE=''
 REQUEST=/etc/mclash/api.request.json
+DOMAINS_REQUEST=/etc/mclash/domains.request.json
 URLFILE=/etc/mclash/subscription.url
 CURL=/usr/bin/curl
 TIMEOUT=/usr/libexec/mclash-timeout
-FETCH=''; FETCH_PID=''; FETCH_HEADERS=''
+FETCH=''; FETCH_PID=''; FETCH_HEADERS=''; FETCH_PROXY=''; FETCH_REQ=''
+OWNED_UPLOAD=''; OWNED_BODY=''; PRIVATE_DOMAINS=''; READ_SNAPSHOT=''
+CLEAN_UPLOAD=0; CLEAN_REQUEST=0; CLEAN_URL=0; CLEAN_DOMAINS=0
 . /usr/libexec/mclash-lock
+
+is_local_address() {
+	local address="$1"
+	case "$address" in
+		''|*[!0-9A-Fa-f:.]*) return 1 ;;
+		::1|0:0:0:0:0:0:0:1) return 0 ;;
+		127.*)
+			awk -v ip="$address" 'BEGIN {
+				n = split(ip, a, ".")
+				if (n != 4 || a[1] != "127") exit 1
+				for (i = 2; i <= 4; i++) {
+					if (a[i] !~ /^(0|[1-9][0-9]{0,2})$/ || a[i] + 0 > 255) exit 1
+				}
+				exit 0
+			}' && return 0
+			;;
+	esac
+	/sbin/ip -o address show | awk -v address="$address" '$3 == "inet" || $3 == "inet6" {split($4,a,"/"); if(a[1] == address) found=1} END {exit !found}'
+}
+config_version_file() {
+	if [ ! -f "$1" ]; then printf '%s\n' missing; return 0; fi
+	sha256sum "$1" | awk '{print $1}'
+}
+cleanup_owned() {
+	[ -z "$FETCH_PID" ] || kill "$FETCH_PID" 2>/dev/null || true
+	[ "$CLEAN_UPLOAD" != 1 ] || rm -f "$UPLOAD"
+	[ "$CLEAN_REQUEST" != 1 ] || rm -f "$REQUEST"
+	[ "$CLEAN_URL" != 1 ] || rm -f "$URLFILE"
+	[ "$CLEAN_DOMAINS" != 1 ] || rm -f "$DOMAINS_REQUEST"
+	[ -z "$OWNED_UPLOAD" ] || rm -f "$OWNED_UPLOAD"
+	[ -z "$OWNED_BODY" ] || rm -f "$OWNED_BODY"
+	[ -z "$PRIVATE_DOMAINS" ] || rm -f "$PRIVATE_DOMAINS"
+	[ -z "$READ_SNAPSHOT" ] || rm -f "$READ_SNAPSHOT"
+	[ -z "$CANDIDATE" ] || rm -f "$CANDIDATE"
+	[ -z "$FETCH" ] || rm -f "$FETCH"
+	[ -z "$FETCH_HEADERS" ] || rm -f "$FETCH_HEADERS"
+	[ -z "$FETCH_PROXY" ] || rm -f "$FETCH_PROXY"
+	[ -z "$FETCH_REQ" ] || rm -f "$FETCH_REQ"
+	release_config_lock
+	mclash_lock_release
+}
 
 active_config() {
 	if service_active && [ -s "$RUNTIME" ]; then printf '%s\n' "$RUNTIME"; else printf '%s\n' "$CONFIG"; fi
@@ -40,6 +84,10 @@ acquire_config_lock() {
 	config_locked=1
 }
 fail() { printf '%s\n' "$1" >&2; exit 1; }
+service_operation() {
+	local message
+	message="$("$INIT" "$1" 2>&1 >/dev/null)" || fail "${message:-Service operation failed}"
+}
 service_active() {
 	local info
 	info="$(ubus call service list '{"name":"mclash"}' 2>/dev/null)" || return 1
@@ -73,11 +121,24 @@ validate() {
 lock() {
 	mkdir -p /var/lock
 	mclash_lock_acquire "$ACTION" || fail 'Another operation is in progress; retry later'
-	trap '[ -z "$FETCH_PID" ] || kill "$FETCH_PID" 2>/dev/null; rm -f "$UPLOAD" "$REQUEST" "$URLFILE" /etc/mclash/domains.request.json; [ -z "$CANDIDATE" ] || rm -f "$CANDIDATE"; [ -z "$FETCH" ] || rm -f "$FETCH"; [ -z "$FETCH_HEADERS" ] || rm -f "$FETCH_HEADERS"; release_config_lock; mclash_lock_release' EXIT
+	trap cleanup_owned EXIT
 	trap 'exit 1' HUP INT TERM
 }
-[ "$#" -eq 1 ] || fail 'Invalid arguments'
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] || fail 'Invalid arguments'
 ACTION="$1"
+request_id="${2:-}"
+if [ "$#" -eq 2 ]; then
+	case "$request_id" in ''|*[!0-9a-f]*) fail 'Invalid arguments' ;; esac
+	[ "${#request_id}" -eq 32 ] || fail 'Invalid arguments'
+	case "$ACTION" in
+		save) UPLOAD="$UPLOAD.$request_id"; CLEAN_UPLOAD=1 ;;
+		api|fetch-subscription) REQUEST="$REQUEST.$request_id"; CLEAN_REQUEST=1 ;;
+		resolve-domains) DOMAINS_REQUEST="$DOMAINS_REQUEST.$request_id"; CLEAN_DOMAINS=1 ;;
+		*) fail 'Invalid arguments' ;;
+	esac
+	trap cleanup_owned EXIT
+	trap 'exit 1' HUP INT TERM
+fi
 case "$1" in
  probe-telegram|probe-openai|probe-baidu|probe-google|probe-youtube|probe-github) exec /usr/libexec/mclash-probe "${1#probe-}" ;;
  check-update) exec /usr/libexec/mclash-update check ;;
@@ -126,20 +187,37 @@ case "$1" in
 		;;
 	resolve-domains)
 		lock
+		CLEAN_DOMAINS=1
+		if [ -f "$DOMAINS_REQUEST" ] && [ ! -L "$DOMAINS_REQUEST" ] && [ "$(wc -c < "$DOMAINS_REQUEST")" -le 131072 ]; then
+			PRIVATE_DOMAINS="$(mktemp /tmp/mclash-domains-req.XXXXXX)" || fail 'Failed to resolve node domains'
+			cp "$DOMAINS_REQUEST" "$PRIVATE_DOMAINS" || fail 'Failed to resolve node domains'
+			rm -f "$DOMAINS_REQUEST"; CLEAN_DOMAINS=0
+		fi
 		dns_active=0; dns_host=''
 		if service_active || [ -s /var/run/mclash/core.pid ] || [ -s /var/run/mclash/starting ] || [ -s /var/run/mclash/network.ready ]; then
 			dns_active=1
 			dns_host="$(awk '$1 == "external-controller:" {gsub(/["\047]/, "", $2); sub(/:[0-9]+$/, "", $2); print $2; exit}' "$(active_config)")"
 			case "$dns_host" in 0.0.0.0|localhost|'[::]') dns_host=127.0.0.1 ;; esac
 			address="$(printf '%s' "$dns_host" | tr -d '[]')"
-			case "$address" in ''|*[!0-9A-Fa-f:.]*) dns_host='' ;; *)
-				/sbin/ip -o address show | awk -v address="$address" '$3 == "inet" || $3 == "inet6" {split($4,a,"/"); if(a[1] == address) found=1} END {exit !found}' || dns_host=''
-			;; esac
+			is_local_address "$address" || dns_host=''
 		fi
-		MCLASH_DNS_ACTIVE="$dns_active" MCLASH_DNS_HOST="$dns_host" /usr/libexec/mclash-resolve || fail 'Failed to resolve node domains'
+		if [ -n "$PRIVATE_DOMAINS" ]; then
+			MCLASH_DOMAINS_REQUEST="$PRIVATE_DOMAINS" MCLASH_DNS_ACTIVE="$dns_active" MCLASH_DNS_HOST="$dns_host" /usr/libexec/mclash-resolve || fail 'Failed to resolve node domains'
+		else
+			MCLASH_DNS_ACTIVE="$dns_active" MCLASH_DNS_HOST="$dns_host" /usr/libexec/mclash-resolve || fail 'Failed to resolve node domains'
+		fi
 		;;
 	read-runtime) cat "$(active_config)" ;;
 	read-config) [ -f "$CONFIG" ] || fail 'Configuration file does not exist'; /usr/libexec/mclash-config-language "$CONFIG" ;;
+	read-config-versioned)
+		[ -f "$CONFIG" ] || fail 'Configuration file does not exist'
+		READ_SNAPSHOT="$(mktemp /tmp/mclash-read.XXXXXX)" || fail 'Failed to read configuration'
+		trap '[ -z "$READ_SNAPSHOT" ] || rm -f "$READ_SNAPSHOT"' EXIT
+		trap 'exit 1' HUP INT TERM
+		cp "$CONFIG" "$READ_SNAPSHOT" || fail 'Failed to read configuration'
+		config_version_file "$READ_SNAPSHOT" || fail 'Failed to read configuration'
+		/usr/libexec/mclash-config-language "$READ_SNAPSHOT" || fail 'Failed to read configuration'
+		;;
 	update-logs) [ ! -f /var/log/mclash-update.log ] || tail -c 524288 /var/log/mclash-update.log | tail -n 100 ;;
 	logs) [ ! -f /var/log/mihomo.log ] || tail -c 524288 /var/log/mihomo.log | tail -n 100 ;;
 	service-logs) [ ! -f /var/log/mclash.log ] || tail -c 524288 /var/log/mclash.log | tail -n 300 ;;
@@ -149,6 +227,12 @@ case "$1" in
 	validate) lock; validate "$CONFIG"; printf '%s\n' 'Configuration validation passed' ;;
 	save)
 		lock
+		CLEAN_UPLOAD=1
+		[ -f "$UPLOAD" ] && [ ! -L "$UPLOAD" ] || fail 'Configuration upload is missing'
+		[ "$(wc -c < "$UPLOAD")" -le 8388736 ] || fail 'The configuration must not exceed 8 MiB'
+		OWNED_UPLOAD="$(mktemp /tmp/mclash-upload.XXXXXX)" || fail 'Unable to create temporary configuration'
+		cp "$UPLOAD" "$OWNED_UPLOAD" || fail 'Failed to read configuration'
+		rm -f "$UPLOAD"; CLEAN_UPLOAD=0
 		acquire_config_lock
 		transitioning && fail 'Service is starting or exiting; wait before saving'
 		if running && [ ! -s "$RUNTIME" ]; then
@@ -159,10 +243,28 @@ case "$1" in
 			mv -f "$CANDIDATE" "$RUNTIME" || fail 'Failed to snapshot runtime configuration'
 			CANDIDATE=''
 		fi
-		[ -f "$UPLOAD" ] && [ ! -L "$UPLOAD" ] || fail 'Configuration upload is missing'
-		[ "$(wc -c < "$UPLOAD")" -le 8388608 ] || fail 'The configuration must not exceed 8 MiB'
+		OWNED_BODY="$(mktemp /tmp/mclash-body.XXXXXX)" || fail 'Unable to create temporary configuration'
+		first_line="$(head -n 1 "$OWNED_UPLOAD")"
+		case "$first_line" in
+			'# Mclash base-version: '*)
+				expected_version="${first_line#'# Mclash base-version: '}"
+				case "$expected_version" in
+					missing) ;;
+					''|*[!0-9a-f]*) fail 'Invalid configuration version' ;;
+					*) [ "${#expected_version}" = 64 ] || fail 'Invalid configuration version' ;;
+				esac
+				current_version="$(config_version_file "$CONFIG")" || fail 'Failed to read configuration'
+				[ "$expected_version" = "$current_version" ] || fail 'Configuration was modified elsewhere; reload and retry'
+				sed '1d' "$OWNED_UPLOAD" > "$OWNED_BODY" || fail 'Failed to read configuration'
+				;;
+			*)
+				[ -z "$request_id" ] || fail 'Invalid configuration version'
+				cp "$OWNED_UPLOAD" "$OWNED_BODY" || fail 'Failed to read configuration'
+				;;
+		esac
+		[ "$(wc -c < "$OWNED_BODY")" -le 8388608 ] || fail 'The configuration must not exceed 8 MiB'
 		CANDIDATE="$(mktemp /etc/mclash/.config.XXXXXX)" || fail 'Unable to create temporary configuration'
-		/usr/libexec/mclash-config-language "$UPLOAD" > "$CANDIDATE" || fail 'Failed to read configuration'
+		/usr/libexec/mclash-config-language "$OWNED_BODY" > "$CANDIDATE" || fail 'Failed to read configuration'
 		validate "$CANDIDATE"
 		chmod 0600 "$CANDIDATE" || fail 'Failed to set configuration permissions'
 		mv -f "$CANDIDATE" "$CONFIG" || fail 'Failed to save configuration'
@@ -170,14 +272,61 @@ case "$1" in
 		;;
 	fetch-subscription)
 		lock
-		[ -f "$URLFILE" ] && [ ! -L "$URLFILE" ] || fail 'Subscription URL is missing'
-		[ "$(wc -c < "$URLFILE")" -le 4096 ] || fail 'Subscription URL is too long'
-		url="$(cat "$URLFILE")"
+		if [ -z "$request_id" ]; then
+			CLEAN_URL=1
+			[ -f "$URLFILE" ] && [ ! -L "$URLFILE" ] || fail 'Subscription URL is missing'
+			[ "$(wc -c < "$URLFILE")" -le 4096 ] || fail 'Subscription URL is too long'
+			url="$(cat "$URLFILE")"
+			rm -f "$URLFILE"; CLEAN_URL=0
+		fi
+		if [ -f "$REQUEST" ] && [ ! -L "$REQUEST" ] && [ "$(wc -c < "$REQUEST")" -le 16384 ]; then
+			CLEAN_REQUEST=1
+			FETCH_REQ="$(mktemp /tmp/mclash-subscription-req.XXXXXX)" || fail 'Unable to create proxy settings file'
+			cp "$REQUEST" "$FETCH_REQ" || fail 'Unable to read runtime proxy settings'
+			rm -f "$REQUEST"; CLEAN_REQUEST=0
+		fi
+		if [ -n "$request_id" ]; then
+			[ -n "$FETCH_REQ" ] || fail 'Subscription URL is missing'
+			url="$(jsonfilter -i "$FETCH_REQ" -e '@.url')"
+			[ "${#url}" -le 4096 ] || fail 'Subscription URL is too long'
+		fi
 		case "$url" in http://*|https://*) ;; *) fail 'Subscription URL must use HTTP or HTTPS' ;; esac
 		[ "$(printf '%s' "$url" | tr -d '\r\n')" = "$url" ] || fail 'Only one subscription can be downloaded at a time'
 		FETCH="$(mktemp /tmp/mclash-subscription.XXXXXX)" || fail 'Unable to create download file'
 		FETCH_HEADERS="$(mktemp /tmp/mclash-subscription-headers.XXXXXX)" || fail 'Unable to create subscription header file'
+		FETCH_PROXY="$(mktemp /tmp/mclash-subscription-proxy.XXXXXX)" || fail 'Unable to create proxy settings file'
+		if service_active; then
+			running && [ -s "$RUNTIME" ] || fail 'Service is starting or exiting; wait before saving'
+			[ -n "$FETCH_REQ" ] && [ -f "$FETCH_REQ" ] || fail 'Runtime proxy settings are missing'
+			proxy="$(jsonfilter -i "$FETCH_REQ" -e '@.proxy')"
+			case "$proxy" in
+				socks5h://*) scheme=socks5h; endpoint="${proxy#socks5h://}" ;;
+				http://*) scheme=http; endpoint="${proxy#http://}" ;;
+				*) fail 'Invalid runtime proxy endpoint' ;;
+			esac
+			case "$endpoint" in
+				\[*\]:*)
+					host="${endpoint#\[}"; host="${host%%\]:*}"
+					port="${endpoint##*\]:}"
+					;;
+				*:*)
+					host="${endpoint%:*}"
+					port="${endpoint##*:}"
+					;;
+				*) fail 'Invalid runtime proxy endpoint' ;;
+			esac
+			case "$port" in ''|*[!0-9]*) fail 'Invalid runtime proxy endpoint' ;; esac
+			[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || fail 'Invalid runtime proxy endpoint'
+			is_local_address "$host" || fail 'Invalid runtime proxy endpoint'
+			credentials="$(jsonfilter -i "$FETCH_REQ" -e '@.credentials')"
+			[ "$(printf '%s' "$credentials" | tr -d '\001-\037\177')" = "$credentials" ] || fail 'Invalid proxy authentication'
+			credentials="$(printf '%s' "$credentials" | sed 's/\\/\\\\/g;s/"/\\"/g')"
+			printf 'proxy = "%s"\nnoproxy = ""\nproxy-user = "%s"\n' "$proxy" "$credentials" > "$FETCH_PROXY"
+		else
+			printf 'proxy = ""\nnoproxy = "*"\n' > "$FETCH_PROXY"
+		fi
 		"$TIMEOUT" 25 "$CURL" --fail --silent --location --connect-timeout 5 --max-time 20 --max-filesize 1048576 \
+			--config "$FETCH_PROXY" \
 			--proto '=http,https' --proto-redir '=http,https' --user-agent clash.meta \
 			--dump-header "$FETCH_HEADERS" --output "$FETCH" "$url" &
   FETCH_PID=$!
@@ -190,9 +339,11 @@ case "$1" in
 		;;
 	api)
 		lock
+		CLEAN_REQUEST=1
 		[ -f "$REQUEST" ] && [ ! -L "$REQUEST" ] || fail 'Proxy control request is missing'
 		[ "$(wc -c < "$REQUEST")" -le 16384 ] || fail 'Request is too large'
 		request="$(cat "$REQUEST")"
+		rm -f "$REQUEST"; CLEAN_REQUEST=0
 		port="$(printf '%s' "$request" | jsonfilter -e '@.port')"
 		case "$port" in ''|*[!0-9]*) fail 'Invalid controller port' ;; esac
 		[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || fail 'Invalid controller port'
@@ -223,8 +374,7 @@ case "$1" in
 		controller_host="$(awk '$1 == "external-controller:" {gsub(/["\047]/, "", $2); sub(/:[0-9]+$/, "", $2); print $2; exit}' "$(active_config)")"
 		case "$controller_host" in 0.0.0.0|localhost|'[::]') controller_host=127.0.0.1 ;; esac
 		address="$(printf '%s' "$controller_host" | tr -d '[]')"
-		case "$address" in ''|*[!0-9A-Fa-f:.]*) fail 'Invalid local controller address' ;; esac
-		/sbin/ip -o address show | awk -v address="$address" '$3 == "inet" || $3 == "inet6" {split($4,a,"/"); if(a[1] == address) found=1} END {exit !found}' || fail 'Controller must listen on a local router address'
+		is_local_address "$address" || fail 'Controller must listen on a local router address'
 		FETCH="$(mktemp /tmp/mclash-api.XXXXXX)" || fail 'Unable to create response file'
 		"$CURL" --fail --silent --max-time 8 --max-filesize 1048576 --noproxy '*' \
 			--request "$method" --header "Authorization: Bearer $secret" \
@@ -235,7 +385,7 @@ case "$1" in
 	start|restart)
 		lock
 		validate "$CONFIG"
-		"$INIT" "$1" || fail 'Service operation failed'
+		service_operation "$1"
 		ready=0
 		for n in $(seq 1 35); do running && ready=1 && break; sleep 1; done
 		[ "$ready" = 1 ] || fail 'Core or capture rules are not ready; check the system log'
@@ -243,9 +393,8 @@ case "$1" in
 		;;
 	stop|enable|disable)
 		lock
-		"$INIT" "$1" || fail 'Service operation failed'
+		service_operation "$1"
 		if [ "$1" = stop ]; then
-			/usr/libexec/mclash-network down || fail 'Capture cleanup failed; check the log'
 			stopped=0
 			for n in $(seq 1 20); do
 				if ! service_active; then stopped=1; break; fi

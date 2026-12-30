@@ -54,5 +54,13 @@ if target.exists() and target.read_bytes() != package.read_bytes():
     shutil.move(target, archive / (target.name + '.' + hashlib.sha256(target.read_bytes()).hexdigest()[:12]))
 shutil.copy2(package, target)
 digest = hashlib.sha256(target.read_bytes()).hexdigest()
-Path(str(target) + '.sha256').write_text(digest + '  ' + target.name + '\n')
+checksums_path = output / 'SHA256SUMS.txt'
+entries = {}
+if checksums_path.exists():
+    for line in checksums_path.read_text().splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            entries[parts[1].lstrip('*')] = parts[0]
+entries[target.name] = digest
+checksums_path.write_text(''.join(f'{value}  {name}\n' for name, value in sorted(entries.items())))
 print('Translation package checked:', target)

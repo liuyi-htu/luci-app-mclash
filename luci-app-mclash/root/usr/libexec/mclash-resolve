@@ -1,7 +1,7 @@
 #!/bin/sh
 # Resolve validated node domains without exposing controller credentials.
 umask 077
-REQUEST=/etc/mclash/domains.request.json
+REQUEST="${MCLASH_DOMAINS_REQUEST:-/etc/mclash/domains.request.json}"
 RESOLVE=/usr/bin/resolveip
 CURL=/usr/bin/curl
 [ -f "$REQUEST" ] && [ ! -L "$REQUEST" ] || exit 1

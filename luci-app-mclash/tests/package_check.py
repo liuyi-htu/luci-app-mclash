@@ -38,6 +38,7 @@ else:
     assert fields['Architecture'] == 'all'
     version = fields['Version']
 assert 'resolveip' in metadata, 'System DNS resolver dependency missing'
+assert 'flock' in metadata, 'flock dependency missing'
 makefile = (root/'Makefile').read_text().splitlines()
 fields = dict(line.split(':=', 1) for line in makefile if line.startswith(('PKG_VERSION:=', 'PKG_RELEASE:=')))
 expected_version = os.environ.get('MCLASH_PACKAGE_VERSION', fields['PKG_VERSION']+'-r'+fields['PKG_RELEASE'])
@@ -72,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix='mclash-package-') as temporary:
         assert delivered == expected, path
     assert (extracted/'usr/share/doc/luci-app-mclash/GPL-3.0.txt').is_file()
     scripts=[extracted/'etc/init.d/mclash', extracted/'etc/uci-defaults/99-luci-app-mclash', *list((extracted/'usr/libexec').glob('mclash-*'))]
-    for name in ['mclash-timeout', 'mclash-ui', 'mclash-update', 'mclash-run', 'mclash-network', 'mclash-dashboard', 'mclash-resolve']:
+    for name in ['mclash-timeout', 'mclash-ui', 'mclash-update', 'mclash-run', 'mclash-network', 'mclash-dashboard', 'mclash-resolve', 'mclash-lock', 'mclash-config-language']:
         path = Path('usr/libexec') / name
         assert (extracted / path).read_bytes() == (root / 'root' / path).read_bytes(), str(path)
     assert (extracted / 'etc/init.d/mclash').read_bytes() == (root / 'root/etc/init.d/mclash').read_bytes()
@@ -81,11 +82,18 @@ with tempfile.TemporaryDirectory(prefix='mclash-package-') as temporary:
         assert path.is_file() and path.stat().st_mode & 0o111, str(path)
         subprocess.run(['busybox','ash','-n',str(path)],check=True)
     assert (extracted/'etc/mclash/config.yaml').is_file()
-    # Fresh installations must validate GEOIP/GEOSITE rules without downloads.
+    # Bundled rule resources must survive both SDK packaging formats unchanged.
     for name in ['GeoIP.dat', 'GeoSite.dat']:
         path = Path('etc/mclash') / name
         assert (extracted / path).read_bytes() == (root / 'root' / path).read_bytes(), str(path)
         assert (extracted / path).stat().st_size > 0, str(path)
+    resources = list((root / 'root/etc/mclash/ruleset').glob('*.mrs'))
+    assert len(resources) == 8, 'Expected eight bundled lightweight rule sets'
+    for source in resources:
+        delivered = extracted / 'etc/mclash/ruleset' / source.name
+        assert delivered.is_file(), str(delivered)
+        assert delivered.read_bytes() == source.read_bytes(), source.name
+    assert (extracted/'etc/mclash/config.yaml').read_bytes() == (root/'root/etc/mclash/config.yaml').read_bytes()
     assert not (extracted/'usr/bin/mihomo').exists()
 
 def digest(path):
@@ -110,7 +118,17 @@ if output.exists():
 import shutil
 shutil.copy2(package, output)
 assert digest(output) == checksum
-output.with_name(output.name + '.sha256').write_text(checksum + '  ' + output.name + '\n')
+def update_checksums(checksums_path, filename, checksum):
+    entries = {}
+    if checksums_path.exists():
+        for line in checksums_path.read_text().splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                entries[parts[1].lstrip('*')] = parts[0]
+    entries[filename] = checksum
+    checksums_path.write_text(''.join(f'{digest}  {name}\n' for name, digest in sorted(entries.items())))
+
+update_checksums(output_dir / 'SHA256SUMS.txt', output.name, checksum)
 (metadata_dir / ('package-metadata-' + arch + '.txt')).write_text(metadata)
 result = {'version': version, 'target': arch, 'format': extension, 'sdk': sdk.name,
           'artifact': str(output), 'sha256': checksum, 'build': 'passed'}

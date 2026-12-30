@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'access.dart';
+import '../lib/shared/android/config_management.dart' show isMatchRule, isSubRule, rulePolicy;
 import 'package:yaml/yaml.dart';
 import 'package:yaml_edit/yaml_edit.dart';
 
@@ -68,7 +69,7 @@ Map<String, dynamic> checkedNetwork(Map args) {
   final stack = args['stack'] ?? 'mixed';
   final interfaces = List<String>.from(args['interfaces'] ?? ['br-lan']);
   if (!['none', 'tun', 'tproxy'].contains(mode)) throw const FormatException('Invalid capture mode');
-  if (!['system', 'gvisor', 'mixed'].contains(stack)) throw const FormatException('Invalid TUN stack');
+  if (!['system', 'gvisor', 'mixed', 'mips'].contains(stack)) throw const FormatException('Invalid TUN stack');
   if (interfaces.isEmpty || interfaces.length > 16 || interfaces.toSet().length != interfaces.length || interfaces.any((name) => !RegExp(r'^[A-Za-z0-9_.-]{1,15}$').hasMatch(name) || ['lo', 'Mclash'].contains(name))) {
     throw const FormatException('Enter a valid LAN interface name; lo and Mclash cannot be selected');
   }
@@ -89,17 +90,64 @@ Map<String, dynamic> checkedNetwork(Map args) {
       policies[source] = target;
     }
   }
-  return {'mode': mode, 'interfaces': interfaces, 'lan': args['lan'] ?? true, 'access': access, if (policies.isNotEmpty) 'accessPolicies': policies, 'router': args['router'] ?? true, 'ipv6': args['ipv6'] ?? false, 'stack': stack};
+  final subRules = <String,List<String>>{};
+  if (args['accessSubRules'] != null) {
+    if (args['accessSubRules'] is! Map) throw const FormatException('Invalid source rules');
+    for (final entry in (args['accessSubRules'] as Map).entries) {
+      final source = checkedAccess([entry.key]).single;
+      if (!access.contains(source) || policies.containsKey(source) || entry.value is! List) throw const FormatException('Invalid source rules');
+      final rules = List<String>.from(entry.value);
+      if (rules.isEmpty || rules.length > 256 || rules.any((r)=>r.trim().isEmpty || RegExp(r'[\r\n]').hasMatch(r))) throw const FormatException('Enter one source rule per line');
+      if (rules.where((r) => isMatchRule(r)).length != 1 || !isMatchRule(rules.last)) throw const FormatException('Source rules must end with one MATCH rule');
+      subRules[source] = rules;
+    }
+  }
+  final rawDelay = args['bootDelay'];
+  int? bootDelay;
+  if (rawDelay != null && rawDelay != 0) {
+    if (rawDelay is! int || rawDelay < 1 || rawDelay > 3600) {
+      throw const FormatException('Boot delay must be an integer between 1 and 3600 seconds');
+    }
+    bootDelay = rawDelay;
+  }
+  return {'mode': mode, 'interfaces': interfaces, 'lan': args['lan'] ?? true, 'access': access, if (policies.isNotEmpty) 'accessPolicies': policies, if (subRules.isNotEmpty) 'accessSubRules':subRules, 'router': args['router'] ?? true, 'ipv6': args['ipv6'] ?? false, 'stack': stack, if (bootDelay != null) 'bootDelay': bootDelay};
 }
 
 String applyNetwork(String content, Map args) {
   final opts = checkedNetwork(args);
   final mode = opts['mode'];
   final active = mode != 'none';
-  final editor = YamlEditor(content.split('\n').where((line) => !line.startsWith(networkPrefix) && !line.startsWith(accessRulesPrefix)).join('\n'));
+  final editor = YamlEditor(content.split('\n').where((line) => !line.startsWith(networkPrefix) && !line.startsWith(accessRulesPrefix) && !line.startsWith(accessSubRulesPrefix)).join('\n'));
   final parsed = loadYaml(content);
   if (parsed is! Map) throw const FormatException('Configuration must be a YAML mapping');
   final policies = opts['accessPolicies'] as Map? ?? {};
+  final sourceRules = opts['accessSubRules'] as Map? ?? {};
+  final subRules = jsonDecode(jsonEncode(parsed['sub-rules'] ?? {})) as Map;
+  for (final line in content.split('\n')) {
+    if (line.startsWith(accessSubRulesPrefix)) {
+      for (final name in jsonDecode(line.substring(accessSubRulesPrefix.length)) as List) { subRules.remove(name); }
+    }
+  }
+  final managedSubRules = <String>[];
+  final sourceNames = <String,String>{};
+  final targets = {'DIRECT','REJECT','REJECT-DROP','PASS','COMPATIBLE','GLOBAL',
+    for (final node in parsed['proxies'] as List? ?? []) node['name'],
+    for (final group in parsed['proxy-groups'] as List? ?? []) group['name']};
+  for (final entry in sourceRules.entries) {
+    for (final rule in entry.value as List) {
+      final target = rulePolicy(rule as String);
+      if (isSubRule(rule) || target == null) throw const FormatException('Invalid source rule');
+      if (!targets.contains(target)) throw const FormatException('Source rule target does not exist');
+    }
+    if (active) {
+      var name = 'mclash-source-${sourceNames.length + 1}';
+      while (subRules.containsKey(name)) { name += '-'; }
+      subRules[name] = entry.value;
+      sourceNames[entry.key as String] = name;
+      managedSubRules.add(name);
+    }
+  }
+  if (subRules.isNotEmpty || parsed.containsKey('sub-rules')) editor.update(['sub-rules'],subRules);
   final nodes = {for (final node in parsed['proxies'] as List? ?? []) if (node is Map) node['name']};
   for (final target in policies.values) {
     if (!nodes.contains(target)) throw const FormatException('Access-control node no longer exists; choose another node or Default');
@@ -107,7 +155,9 @@ String applyNetwork(String content, Map args) {
   final managedRules = <String>[
     if (active)
       for (final source in opts['access'] as List<String>)
-        if (policies.containsKey(source))
+        if (sourceNames.containsKey(source))
+          for (final cidr in accessCidrs(source)) 'SUB-RULE,(SRC-IP-CIDR,$cidr),${sourceNames[source]}'
+        else if (policies.containsKey(source))
           for (final cidr in accessCidrs(source)) 'SRC-IP-CIDR,$cidr,${policies[source]}',
   ];
   final userRules = accessUserRules(content);
@@ -167,7 +217,7 @@ String applyNetwork(String content, Map args) {
   }
   final metadata = jsonEncode(opts);
   if (metadata.length > 32768 || utf8.encode(metadata).length > 32768) throw const FormatException('Capture settings are too large');
-  return canonicalControllerMarker('$networkPrefix$metadata\n${managedRules.isEmpty ? '' : '$accessRulesPrefix${jsonEncode(managedRules)}\n'}$editor');
+  return canonicalControllerMarker('$networkPrefix$metadata\n${managedRules.isEmpty ? '' : '$accessRulesPrefix${jsonEncode(managedRules)}\n'}${managedSubRules.isEmpty ? '' : '$accessSubRulesPrefix${jsonEncode(managedSubRules)}\n'}$editor');
 }
 
 String applyController(String content, Map args) {

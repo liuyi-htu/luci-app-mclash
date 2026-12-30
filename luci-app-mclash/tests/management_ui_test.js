@@ -11,10 +11,11 @@ function E(tag,attrs,children) {
  Object.defineProperty(n,'firstChild',{get(){return this.children[0];}});
  Object.defineProperty(n,'textContent',{set(){this.children=[];}});return n;
 }
-const Module=new Function('baseclass','E','_','ui','overrides','notifications',fs.readFileSync(__dirname+'/../htdocs/luci-static/resources/mclash/management.js','utf8'))(
+const Module=new Function('baseclass','E','_','ui','overrides','notifications','template',fs.readFileSync(__dirname+'/../htdocs/luci-static/resources/mclash/management.js','utf8'))(
  {extend:x=>function(){Object.assign(this,x);}},E,(text,context)=>context==='mclash'?text:({Edit:'\u7f16\u8f91',Delete:'\u5220\u9664',Cancel:'\u53d6\u6d88',Save:'\u4fdd\u5b58'}[text]||text),{showModal(title,children){dialog=E('div',{},children);},hideModal(){dialog=null;}},
- {call(op,content,args){if(op==='summary')return data;saved=args;if(op==='rules')data.rules=args.rules;return content;}},{show(message,type){notices.push({message,type});}});
-const manager=new Module().render(()=>'',async()=>{},()=>false);
+ {call(op,content,args){if(op==='summary')return data;if(op==='groupReferences')return data.references||[];if(op==='nodeSchema')return {protocols:{vmess:'Vmess',http:'Http'},fields:{BasicOption:{udp:'flag'},Vmess:{name:'text',server:'text',port:'integer',uuid:'text',network:'text'},Http:{name:'text',server:'text',port:'integer',headers:'json'}}};if(op==='readNode')return {name:'Manual',type:'http',server:'proxy.example',port:80,headers:{'X-Test':'keep'}};if(op==='shareNode')return {yaml:'name: Manual',link:null};saved=args;if(op==='rules')data.rules=args.rules;if(op==='resetGroups')saved={op,args};return content;}},{show(message,type){notices.push({message,type});}},{text:'proxy-groups:\n- name: 🚀 Domestic\n  type: select\n  proxies: [DIRECT]\n- name: 🌍 Foreign\n  type: select\n  proxies: [DIRECT]\n'});
+let version='initial', liveVersion=version;
+const manager=new Module().render(()=>'',async()=>{},()=>{version=liveVersion;return false;},()=>version);
 const nodes=n=>n&&typeof n==='object'?[n,...(n.children||[]).flatMap(nodes)]:[];
 const buttons=n=>nodes(n).filter(n=>n.tag==='button');
 async function click(root,label){const n=buttons(root).find(n=>n.attrs['aria-label']===label||n.children[0]===label);assert.ok(n,label);await n.attrs.click({currentTarget:n});}
@@ -51,12 +52,145 @@ async function click(root,label){const n=buttons(root).find(n=>n.attrs['aria-lab
  type.value='url-test';type.listeners.change();assert.equal(url.value,'https://www.gstatic.com/generate_204');assert.equal(interval.value,'300');
  url.value='https://custom.example/check';interval.value='900';type.value='fallback';type.listeners.change();assert.equal(url.value,'https://custom.example/check');assert.equal(interval.value,'900');
  type.value='load-balance';url.value='';interval.value='';await click(dialog,'Save');assert.equal(saved.group.url,'https://www.gstatic.com/generate_204');assert.equal(saved.group.interval,300);
- await click(manager.element,'Rule management');assert.deepEqual(buttons(dialog).map(n=>n.children[0]),['Edit','↓','Delete','Edit','↑','Delete','Add rule','Close']);
+ async function editHealth(group) {
+  data.groups=[group];await click(manager.element,'Proxy group management');await click(dialog,'Edit');
+ }
+ const original={name:'test',type:'url-test',proxies:['DIRECT'],url:'https://custom.example/health',interval:600,timeout:8123,lazy:false,'expected-status':'200/204',tolerance:75,icon:'keep.svg'};
+ await editHealth(original);
+ assert.equal(field('Test timeout (milliseconds)').value,'8123');
+ assert.equal(field('Lazy health checks').value,'off');
+ assert.equal(field('Switch tolerance (milliseconds)').value,'75');
+ field('Type').value='select';field('Type').listeners.change();
+ assert.equal(field('Periodic health checks'),undefined);
+ assert.equal(nodes(dialog).find(n=>n.attrs.class==='mclash-health-settings').attrs.style,'display:none');
+ field('Type').value='url-test';field('Type').listeners.change();
+ assert.equal(field('Test interval (seconds)').value,'600','unsaved type changes retain the valid interval');
+ assert.equal(field('Test URL').value,original.url);
+ field('Type').value='select';field('Type').listeners.change();
+ await click(dialog,'Save');
+ assert.equal(saved.group.interval,undefined);assert.equal(saved.group.url,original.url);
+ assert.equal(saved.group.timeout,undefined);assert.equal(saved.group.lazy,undefined);assert.equal(saved.group['expected-status'],undefined);
+ assert.equal(saved.group.tolerance,undefined);assert.equal(saved.group.icon,'keep.svg');
+ await editHealth(saved.group);
+ assert.equal(field('Test URL').value,original.url);assert.equal(field('Periodic health checks'),undefined);
+ assert.equal(nodes(dialog).find(n=>n.attrs.class==='mclash-health-settings').attrs.style,'display:none');
+ field('Type').value='url-test';field('Type').listeners.change();
+ assert.equal(field('Test interval (seconds)').value,'300');
+ field('Test interval (seconds)').value='-1';const prior=saved;
+ await click(dialog,'Save');assert.equal(saved,prior);assert.match(notices.pop().message,/interval/);
+ field('Test interval (seconds)').value='300';field('Test timeout (milliseconds)').value='0';
+ await click(dialog,'Save');assert.equal(saved,prior);assert.match(notices.pop().message,/timeout/);
+ field('Test timeout (milliseconds)').value='5000';
+ field('Expected HTTP status').value='599-200';field('Expected HTTP status').listeners.input();
+ await click(dialog,'Save');assert.equal(saved,prior);assert.match(notices.pop().message,/expected status/);
+ field('Expected HTTP status').value='200-299/304';await click(dialog,'Save');
+ assert.equal(saved.group.interval,300);assert.equal(saved.group['expected-status'],'200-299/304');
+ await editHealth(saved.group);field('Type').value='load-balance';field('Type').listeners.change();
+ field('Load balancing strategy').value='sticky-sessions';field('Expected HTTP status').value='';field('Expected HTTP status').listeners.input();
+ await click(dialog,'Save');assert.equal(saved.group.strategy,'sticky-sessions');assert.equal(saved.group['expected-status'],undefined);
+ await editHealth(saved.group);field('Type').value='url-test';field('Type').listeners.change();field('Switch tolerance (milliseconds)').value='-1';
+ await click(dialog,'Save');assert.match(notices.pop().message,/tolerance/);
+ field('Switch tolerance (milliseconds)').value='50';await click(dialog,'Save');
+ assert.equal(saved.group.tolerance,50);assert.equal(saved.group.strategy,undefined);assert.equal(saved.group.url,original.url);
+ await editHealth({name:'test',type:'select',proxies:['DIRECT']});assert.equal(field('Periodic health checks'),undefined);
+ field('Type').value='fallback';field('Type').listeners.change();await click(dialog,'Save');
+ assert.equal(saved.group['expected-status'],'204');assert.equal(saved.group.timeout,5000);assert.equal(saved.group.lazy,true);
+ await editHealth({...original,type:'select',interval:123});await click(dialog,'Save');
+ assert.equal(saved.group.interval,undefined,'saving an old manual group removes periodic checks');
+ assert.equal(saved.group.timeout,undefined);assert.equal(saved.group['expected-status'],undefined);
+ await editHealth({...original,interval:0});await click(dialog,'Save');
+ assert.equal(saved.group.interval,0,'an explicit zero interval on an automatic group is retained');
+ for (const source of ['select','url-test','fallback','load-balance']) {
+  for (const target of ['select','url-test','fallback','load-balance']) {
+   await editHealth({...original,type:source,strategy:'sticky-sessions','hash-key':'src-ip','max-failed-times':4});
+   field('Type').value=target;field('Type').listeners.change();await click(dialog,'Save');
+   assert.equal(saved.group.icon,'keep.svg');assert.equal(saved.group.url,original.url);
+   assert.equal(saved.group['max-failed-times'],target==='select'?undefined:4);
+   assert.equal(saved.group['hash-key'],target==='load-balance'?'src-ip':undefined);
+   assert.equal(saved.group.tolerance,target==='url-test'?75:undefined);
+   assert.equal(saved.group.strategy,target==='load-balance'?'sticky-sessions':undefined);
+  }
+ }
+ await editHealth({...original,type:'load-balance',strategy:'round-robin','hash-key':'src-ip'});await click(dialog,'Save');
+ assert.equal(saved.group['hash-key'],undefined);
+ for (const choice of ['off','DIRECT','REJECT','DIRECT + REJECT']) {
+  await editHealth(original);field('Built-in policies').value=choice;await click(dialog,'Save');
+  assert.equal(saved.includeDirect,choice.includes('DIRECT'));assert.equal(saved.includeReject,choice.includes('REJECT'));
+ }
+ data.groups=[];await click(manager.element,'Proxy group management');await click(dialog,'Add proxy group');
+ assert.equal(field('Built-in policies').value,'off');await click(dialog,'Cancel');
+ await click(manager.element,'Rule management');assert.deepEqual(buttons(dialog).map(n=>n.children[0]),['Edit','↓','Delete','Edit','↑','Delete','Add rule','Rule providers','Restore default rules','Close']);
  await click(dialog,'Edit');assert.deepEqual(buttons(dialog).map(n=>n.children[0]),['Cancel','Save']);field('Rule').value='DOMAIN,new.example,DIRECT';await click(dialog,'Save');assert.equal(saved.rules[0],'DOMAIN,new.example,DIRECT');
  await click(manager.element,'Rule management');await click(dialog,'↓');assert.deepEqual(saved.rules,['MATCH,DIRECT','DOMAIN,new.example,DIRECT']);
  await click(manager.element,'Rule management');await click(dialog,'Delete');assert.deepEqual(saved.rules,['DOMAIN,new.example,DIRECT']);
  await click(manager.element,'Rule management');await click(dialog,'Add rule');field('Rule').value='MATCH,DIRECT';await click(dialog,'Save');assert.equal(saved.rules.length,2);
- await click(manager.element,'Proxy chains');assert.ok(nodes(dialog).some(n=>n.attrs.class==='mclash-modal-scroll'));
+ await click(manager.element,'Proxy group management');
+ assert.deepEqual(buttons(dialog).filter(n=>['Proxy chains','Add proxy group','Restore default proxy groups','Close'].includes(n.children[0])).map(n=>n.children[0]),['Proxy chains','Add proxy group','Restore default proxy groups','Close']);
+ await click(dialog,'Proxy chains');assert.ok(nodes(dialog).some(n=>n.attrs.class==='mclash-modal-scroll'));
+ assert.ok(!buttons(dialog).some(n=>n.children[0]==='Add chain'));
+ await click(dialog,'Close');assert.ok(buttons(dialog).some(n=>n.children[0]==='Add proxy group'));
+ await click(dialog,'Proxy chains');
  await click(dialog,'Edit');assert.ok(nodes(dialog).some(n=>n.attrs.class==='mclash-modal-scroll'));
- console.log('Rule rows, group test defaults and hidden chain scrollbars passed');
+ data.groups=[original];await editHealth(original);
+ field('Node IP filter').value='port';field('Node IP filter').listeners.change();
+ field('Node ports (comma separated)').value='0,443';const beforePort=saved;await click(dialog,'Save');
+ assert.equal(saved,beforePort);assert.match(notices.pop().message,/ports/);
+ field('Node ports (comma separated)').value='80,443,80';await click(dialog,'Save');assert.equal(saved.ipFilter,'port:80,443');
+ await click(manager.element,'Add node');await click(dialog,'Create node');
+ field('name').value='New';field('server').value='192.0.2.1';field('port').value='443';field('uuid').value='sample';
+ await click(dialog,'Save');assert.equal(saved.node.port,443);assert.equal(saved.node.type,'vmess');assert.equal(saved.original,null);
+ data.manualNodes=['Manual'];await click(manager.element,'Add node');await click(dialog,'Edit');
+ field('name').value='Edited';field('port').value='8080';await click(dialog,'Share node');await click(dialog,'Back');
+ assert.equal(field('name').value,'Edited');assert.equal(field('port').value,'8080');
+ field('headers').value='invalid';const beforeJson=saved;await click(dialog,'Save');assert.equal(saved,beforeJson);assert.match(notices.pop().message,/JSON/);
+ field('headers').value='{"X-Test":"updated"}';await click(dialog,'Save');
+ assert.equal(saved.node.name,'Edited');assert.equal(saved.original.name,'Manual');assert.deepEqual(saved.node.headers,{'X-Test':'updated'});
+ await editHealth(original);
+ assert.equal(field('Chain proxy').value,'off');field('Chain proxy').value='on';field('Chain proxy').listeners.change();
+ field('Upstream proxy').value='A';await click(dialog,'Save');assert.equal(saved.group['mclash-chain-upstream'],'A');
+ await editHealth(saved.group);field('Chain proxy').value='off';await click(dialog,'Save');assert.equal(saved.group['mclash-chain-upstream'],undefined);
+ data.providers={Sample:{type:'http',behavior:'domain',format:'mrs',url:'https://example.org/sample.mrs',path:'./ruleset/sample.mrs',proxy:'DIRECT'}};
+ await click(manager.element,'Rule management');await click(dialog,'Rule providers');await click(dialog,'Edit');
+ assert.equal(field('Download via').value,'DIRECT');await click(dialog,'Save');assert.equal(saved.provider.proxy,'DIRECT');
+ await click(manager.element,'Rule management');await click(dialog,'Restore default rules');await click(dialog,'Cancel');
+ assert.ok(buttons(dialog).some(n=>n.children[0]==='Add rule'));
+ data.ruleState={rules:[{text:'DOMAIN,ok.example,DIRECT',enabled:true},{text:'mAtCh,DIRECT',enabled:true}],providers:{}};
+ await click(manager.element,'Rule management');
+ const boxes=nodes(dialog).filter(n=>n.tag==='input'&&n.attrs.type==='checkbox');
+ assert.equal(boxes.length,2);assert.equal(boxes[0].attrs.disabled,null);assert.equal(boxes[1].attrs.disabled,'');
+ delete data.ruleState;
+ data.groups=[original];data.references=[{kind:'Rule provider',name:'Service rules'},{kind:'DNS'}];
+ await click(manager.element,'Proxy group management');const beforeBlocked=saved;await click(dialog,'Delete');
+ assert.equal(saved,beforeBlocked);assert.match(notices.pop().message,/Service rules; DNS/);
+ await click(dialog,'Restore default proxy groups');
+ assert.equal(saved,beforeBlocked);assert.match(notices.pop().message,/test - Group is used by: Rule provider: Service rules; DNS/);
+ delete data.references;
+ await click(dialog,'Restore default proxy groups');await click(dialog,'Cancel');
+ assert.ok(buttons(dialog).some(n=>n.children[0]==='Add proxy group'));
+ await click(dialog,'Restore default proxy groups');await click(dialog,'Confirm');
+ assert.equal(saved.op,'resetGroups');assert.match(saved.args.template,/Domestic/);
+ await editHealth({name:'test',type:'select',use:['Local'],filter:'^Provider'});
+ field('Name').value='Renamed';
+ await click(dialog,'Save');
+ assert.equal(saved.group.filter,'^Provider');
+ assert.equal(saved.filter,undefined);
+ assert.equal(saved.ipFilter,undefined);
+ await editHealth(original);
+ const beforeConflict=saved;
+ field('Name').value='Renamed';
+ liveVersion='updated elsewhere';
+ await click(dialog,'Save');
+ assert.equal(saved,beforeConflict);
+ assert.match(notices.pop().message,/modified elsewhere/);
+ // Chinese UI Add rule provider defaults Download via to localized 🌍 国外 instead of DIRECT.
+ let zhDialog;
+ const zhData=Object.assign({},data,{policies:['DIRECT','🚀 \u56fd\u5185','🌍 \u56fd\u5916'],providers:{},allProviders:{}});
+ const zhDict={'Rule management':'\u89c4\u5219\u7ba1\u7406','Rule providers':'\u89c4\u5219\u96c6','Add rule provider':'\u65b0\u589e\u89c4\u5219\u96c6','Download via':'\u4e0b\u8f7d\u65b9\u5f0f','Foreign':'\u56fd\u5916'};
+ const ZhModule=new Function('baseclass','E','_','ui','overrides','notifications','template',fs.readFileSync(__dirname+'/../htdocs/luci-static/resources/mclash/management.js','utf8'))(
+  {extend:x=>function(){Object.assign(this,x);}},E,(text,context)=>context==='mclash'?(zhDict[text]||text):text,{showModal(title,children){zhDialog=E('div',{},children);},hideModal(){zhDialog=null;}},
+  {call(op){if(op==='summary')return zhData;return '';}},{show(){}},{text:''});
+ const zhManager=new ZhModule().render(()=>'',async()=>{},()=>false,()=>'v1');
+ await click(zhManager.element,'\u89c4\u5219\u7ba1\u7406');await click(zhDialog,'\u89c4\u5219\u96c6');await click(zhDialog,'\u65b0\u589e\u89c4\u5219\u96c6');
+ assert.equal(nodes(zhDialog).find(n=>n.attrs['aria-label']==='\u4e0b\u8f7d\u65b9\u5f0f').value,'🌍 \u56fd\u5916');
+ console.log('Rule rows, group test defaults, download proxy and hidden chain scrollbars passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -8,9 +8,17 @@ Repository: https://github.com/liuyi-htu/Mclash
 
 Embedded Zashboard v3.29.1 (MIT), official dist-no-fonts.zip SHA256 21371cd111b6b3d87774f3ea3ddeacdcb0f6aff8690a16d652daa3ea6e3b0145. Upstream: https://github.com/Zephyruso/zashboard. Third party notices included in dashboard assets.
 
-Bundled GeoIP.dat and GeoSite.dat from MetaCubeX/meta-rules-dat (GPL-3.0).
+Bundled GeoIP.dat, GeoSite.dat, and eight MRS rule-set files under /etc/mclash/ruleset/ (geoip-cn.mrs, geoip-telegram.mrs, geosite-ai.mrs, geosite-cn.mrs, geosite-google.mrs, geosite-non-cn.mrs, geosite-telegram.mrs, geosite-youtube.mrs) from MetaCubeX/meta-rules-dat (GPL-3.0).
 Upstream data sources and build workflow: https://github.com/MetaCubeX/meta-rules-dat
-Release: https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest
-Downloaded: 2026-10-12. License text: GPL-3.0.txt in the installed documentation.
+Release / branch: https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest and branch meta
+Downloaded: GeoIP.dat / GeoSite.dat on 2026-10-12; MRS rule sets on 2026-12-27. License text: GPL-3.0.txt in the installed documentation.
 GeoIP.dat SHA256: 116cc0f03d48991962f7f9cdbbcf53d45d89777f9c3cd1a663210853e5df6093
 GeoSite.dat SHA256: c951c1afc331ea82a46f568785d73d5bd1bcc99626739639ae9dfaa3f6aa6e71
+geoip-cn.mrs SHA256: 4eb1cd9f0d95c3fafd0dedf9f4b8b8307b4c4a965d332ad72217f4ad2778c247
+geoip-telegram.mrs SHA256: d121af95b9aeca3d8c29b2112d5e6685b2a6716383df8ae31b5fbb3408c527b3
+geosite-ai.mrs SHA256: 65dc315b4e4ff919d317efee81a81b37e37d78955be4d275e25502e32e3a1a98
+geosite-cn.mrs SHA256: 0b8c7c4d9773471991dd65737fdb16f3bf1baf2512c8b764d4c235318f01b7c6
+geosite-google.mrs SHA256: 9ce4574d0e1077a565feef3c3f33de5ab50ac686c62738b039f5849c8db8a3e3
+geosite-non-cn.mrs SHA256: 339628cda651cae927d700c6318ba11bcc170069bb5ddab396cea30538afbee1
+geosite-telegram.mrs SHA256: ffa4d1d3e8649965e529c1c570d8add75a0d6f70aa8503ece8add841ce48c0e7
+geosite-youtube.mrs SHA256: f26438652435269e553a000aea4470288f75b2364169d652c4cdaa8019c436d6

@@ -117,9 +117,13 @@ class NetworkIntegration(unittest.TestCase):
         replacements = {'/etc/mclash/config.yaml': str(cls.config), '/var/run/mclash': str(cls.state),
                         '/usr/share/nftables.d/chain-pre': str(cls.includes), '/sbin/ip': shutil.which('ip'),
                         '/usr/sbin/nft': shutil.which('nft'), '/usr/libexec/mclash-log': str(cls.base / 'log-helper'),
+                        '/usr/libexec/mclash-lock': str(cls.base / 'lock-helper'),
                         '/var/log': str(cls.base / 'logs'), '/var/lock/mclash-log': str(cls.base / 'log-lock'), '/usr/share/libubox/jshn.sh': str(jshn / 'share/libubox/jshn.sh')}
         for old, new in replacements.items():
             script = script.replace(old, new)
+        lock_source = (ROOT / 'root/usr/libexec/mclash-lock').read_text()
+        (cls.base / 'lock-helper').write_text(lock_source)
+        (cls.base / 'lock-helper').chmod(0o755)
         cls.helper = cls.base / 'network'
         cls.helper.write_text(script.replace('#!/bin/sh', '#!' + shutil.which('busybox') + ' ash', 1))
         cls.helper.chmod(0o755)
@@ -262,9 +266,9 @@ if not dns:
         self.start_core('tproxy')
         log = (self.base / 'logs/mclash.log').read_text()
         self.assertIn('Capture firewall rules and policy routes applied', log)
-        self.assertIn('local default dev lo', log)
         self.assertNotIn('table inet mclash {', log)
-        self.assertIn('Capture firewall rules and policy routes applied', log)
+        for family in ['-4', '-6']:
+            self.assertIn('local default dev lo', command('ip', family, 'route', 'show', 'table', '166').stdout)
         for family, source in [(4, '203.0.113.1'), (6, '2001:db8:1::1')]:
             self.assertEqual(self.probe(family).splitlines(), [source, source])
             self.assertEqual(self.probe(family, True), 'DNS OK')
@@ -459,6 +463,81 @@ s=socket.socket(af,socket.SOCK_STREAM);s.settimeout(3);s.connect((target,53));s.
                         proc.terminate()
                         proc.wait(timeout=15)
                     stream.close()
+
+    def test_tun_ignores_occupied_tproxy_port(self):
+        parser = self.host / 'jsonfilter'
+        parser.write_text('#!/usr/bin/env python3\nimport json,sys\nprint(json.load(sys.stdin).get("mode", "none"))\n')
+        parser.chmod(0o755)
+        runner = self.base / 'runner-tun-port'
+        source = (ROOT / 'root/usr/libexec/mclash-run').read_text()
+        source = source.replace('/usr/bin/mihomo', str(self.core)).replace('/usr/libexec/mclash-network', str(self.helper)).replace('/usr/libexec/mclash-dashboard', str(self.dashboard)).replace('/usr/libexec/mclash-log', str(self.base / 'log-helper'))
+        source = source.replace('/etc/mclash/config.yaml', str(self.config)).replace('/etc/mclash', str(self.base)).replace('/var/run/mclash', str(self.state))
+        runner.write_text(source)
+        cfg = self.make_config('tun')
+        self.assertIn('tproxy-port: 0', cfg)
+        tcp_holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        udp_holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            tcp_holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tcp_holder.bind(('0.0.0.0', 7893))
+            tcp_holder.listen(1)
+            udp_holder.bind(('0.0.0.0', 7893))
+            runner_log = self.base / 'runner-tun-7893.log'
+            with runner_log.open('w') as stream:
+                proc = subprocess.Popen(['busybox', 'ash', str(runner)], env=self.env, stdout=stream, stderr=stream)
+                try:
+                    for _ in range(70):
+                        self.assertIsNone(proc.poll(), 'TUN failed when 7893 was occupied: ' + runner_log.read_text())
+                        if (self.state / 'network.ready').exists():
+                            break
+                        time.sleep(.1)
+                    else:
+                        self.fail('TUN did not become ready with 7893 occupied')
+                    self.assertEqual(self.probe(4).splitlines(), ['203.0.113.1'] * 2)
+                    self.assertEqual(self.probe(4, True), 'DNS OK')
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=15)
+            self.assert_clean()
+        finally:
+            tcp_holder.close()
+            udp_holder.close()
+
+    def test_capture_lock_recovers_after_crash_and_blocks_live_owner(self):
+        lock_dir = self.state / 'network.lock'
+        self.state.mkdir(parents=True, exist_ok=True)
+        # 1. Live holder must block check, up, and down without losing the lock.
+        holder = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--idle'])
+        try:
+            live_stamp = Path(f'/proc/{holder.pid}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+            self.make_config('none')
+            lock_dir.mkdir()
+            (lock_dir / 'owner').write_text(f'{holder.pid} {live_stamp} up\n')
+            for action in ['check', 'up', 'down']:
+                res = self.helper_call(action, check=False)
+                self.assertNotEqual(res.returncode, 0, f'{action} must reject active lock')
+                self.assertIn('in progress', res.stderr)
+                self.assertTrue(lock_dir.exists())
+            # 2. PID reuse (live PID with stale start-time stamp) must recover for check, up, down.
+            for action in ['check', 'up', 'down']:
+                (lock_dir / 'owner').write_text(f'{holder.pid} 1 {action}\n')
+                res = self.helper_call(action, check=False)
+                self.assertEqual(res.returncode, 0, f'{action} must recover PID-reused lock: {res.stderr}')
+                self.assertFalse(lock_dir.exists())
+                lock_dir.mkdir()
+            (lock_dir / 'owner').unlink(missing_ok=True)
+            lock_dir.rmdir()
+        finally:
+            holder.terminate()
+            holder.wait(timeout=5)
+        # 3. Dead PID stale lock must recover for check, up, down.
+        dead_pid = holder.pid
+        for action in ['check', 'up', 'down']:
+            lock_dir.mkdir(exist_ok=True)
+            (lock_dir / 'owner').write_text(f'{dead_pid} {live_stamp} {action}\n')
+            res = self.helper_call(action, check=False)
+            self.assertEqual(res.returncode, 0, f'{action} must recover dead lock: {res.stderr}')
+            self.assertFalse(lock_dir.exists())
 
     def test_conflict_and_apply_failure(self):
         self.make_config('tproxy')

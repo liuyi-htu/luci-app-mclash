@@ -4,12 +4,12 @@ A Mihomo manager for OpenWrt with TUN/TProxy capture, subscriptions, nodes, prox
 
 - Independent subscription updates and core updates.
 - Browser/router latency tests and service logs.
-- Built-in GeoIP and GeoSite databases.
+- Built-in GeoIP, GeoSite and lightweight MRS rule sets.
 - English UI with an optional Simplified Chinese package.
 
 ## Install
 
-Current release: **v2.0.6** (`2.0.6-r1`).
+Current release: **v2.1.0** (`2.1.0-r1`).
 
 Download the APK or IPK matching your firmware from [Releases](https://github.com/liuyi-htu/luci-app-mclash/releases/latest). Install `luci-i18n-mclash-zh-cn` for Chinese translations. Mihomo is installed separately through the plugin.
 

@@ -9,6 +9,9 @@
         "/usr/libexec/mclash-ui read-config": [
           "exec"
         ],
+        "/usr/libexec/mclash-ui read-config-versioned": [
+          "exec"
+        ],
         "/usr/libexec/mclash-ui logs": [
           "exec"
         ],
@@ -54,13 +57,7 @@
     },
     "write": {
       "file": {
-        "/etc/mclash/config.upload.yaml": [
-          "write"
-        ],
         "/usr/libexec/mclash-ui validate": [
-          "exec"
-        ],
-        "/usr/libexec/mclash-ui save": [
           "exec"
         ],
         "/usr/libexec/mclash-ui start": [
@@ -76,18 +73,6 @@
           "exec"
         ],
         "/usr/libexec/mclash-ui disable": [
-          "exec"
-        ],
-        "/etc/mclash/api.request.json": [
-          "write"
-        ],
-        "/etc/mclash/subscription.url": [
-          "write"
-        ],
-        "/usr/libexec/mclash-ui api": [
-          "exec"
-        ],
-        "/usr/libexec/mclash-ui fetch-subscription": [
           "exec"
         ],
         "/tmp/mclash-mihomo.upload": [
@@ -114,10 +99,25 @@
         "/usr/libexec/mclash-ui cancel-fetch": [
           "exec"
         ],
-        "/etc/mclash/domains.request.json": [
+        "/etc/mclash/config.upload.yaml.*": [
           "write"
         ],
-        "/usr/libexec/mclash-ui resolve-domains": [
+        "/etc/mclash/api.request.json.*": [
+          "write"
+        ],
+        "/etc/mclash/domains.request.json.*": [
+          "write"
+        ],
+        "/usr/libexec/mclash-ui save *": [
+          "exec"
+        ],
+        "/usr/libexec/mclash-ui api *": [
+          "exec"
+        ],
+        "/usr/libexec/mclash-ui resolve-domains *": [
+          "exec"
+        ],
+        "/usr/libexec/mclash-ui fetch-subscription *": [
           "exec"
         ]
       }

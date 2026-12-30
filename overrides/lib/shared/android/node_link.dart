@@ -139,31 +139,13 @@ String addNodeLink(String content, String link) {
   final value = link.trim();
   final isLink = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(value);
   final imported = isLink ? [parseNodeLink(value)] : parseMihomoNodes(value);
-  final node = imported.first;
+  return addManualNodes(content, imported);
+}
+
+String addManualNodes(String content, List<Map<String, dynamic>> imported) {
   final hostOverride = readSubscriptionHost(content);
-  if (isLink &&
-      node['type'] == 'vmess' &&
-      hostOverride.isNotEmpty &&
-      ['http', 'ws'].contains(node['network'])) {
-    final host = hostOverride.trim();
-    if (RegExp(r'[\s/\\?#]').hasMatch(host)) {
-      throw const FormatException('Host must not contain a URL, path or whitespace');
-    }
-    final key = node['network'] == 'http' ? 'http-opts' : 'ws-opts';
-    final options = node[key] as Map<String, dynamic>;
-    if (host.isEmpty) {
-      options.remove('headers');
-    } else {
-      options['headers'] = {
-        'Host': node['network'] == 'http'
-            ? host
-                .split(',')
-                .map((s) => s.trim())
-                .where((s) => s.isNotEmpty)
-                .toList()
-            : host
-      };
-    }
+  if (hostOverride.isNotEmpty) {
+    for (final node in imported) { setSubscriptionTransportHost(node, hostOverride); }
   }
   final config = loadYaml(content) as YamlMap;
   final nodes = config['proxies'] as List? ?? [];
@@ -202,7 +184,7 @@ String addNodeLink(String content, String link) {
   var result = editor.toString();
   final filters = readSubscriptionFilters(content);
   if (filters.isNotEmpty) {
-    result = applySubscriptionFilters(result, filters);
+    result = applySubscriptionFilters(result, filters, preserveUse: true);
   } else if (!content
       .split('\n')
       .any((line) => line.startsWith(groupFilterPrefix))) {
@@ -297,21 +279,34 @@ String deleteManualNode(String content, String name) {
     throw const FormatException('Only manually added nodes can be deleted');
   }
   final config = loadYaml(content) as YamlMap;
+  if ((config['proxy-groups'] as List? ?? []).any((group) => group['mclash-chain-upstream'] == name)) {
+    throw const FormatException('Node is still used as an upstream proxy');
+  }
+  final dialerRefs = [
+    for (final node in config['proxies'] as List)
+      if (node['name'] != name && node['dialer-proxy'] == name)
+        node['name'].toString()
+  ];
+  if (dialerRefs.isNotEmpty) {
+    throw FormatException('Node is still referenced by node dialer-proxy: ${dialerRefs.join(', ')}');
+  }
   final nodes = [
     for (final node in config['proxies'] as List)
       if (node['name'] != name) Map<dynamic, dynamic>.from(node as Map)
   ];
-  for (final node in nodes) {
-    if (node['dialer-proxy'] == name) node.remove('dialer-proxy');
-  }
   final editor = YamlEditor(content)..update(['proxies'], nodes);
   final groups = config['proxy-groups'] as List? ?? [];
   for (var i = 0; i < groups.length; i++) {
-    final members = groups[i]['proxies'];
+    final group = groups[i];
+    final members = group['proxies'];
     if (members is List && members.contains(name)) {
       final retained = members.where((node) => node != name).toList();
+      final hasDynamic = group is Map && hasDynamicGroupSource(group);
+      final fallback = group is Map && hasEmptyFallback(group)
+          ? [(group['empty-fallback'] as String).trim()]
+          : ['DIRECT'];
       editor.update(['proxy-groups', i, 'proxies'],
-          retained.isEmpty ? ['DIRECT'] : retained);
+          retained.isEmpty && !hasDynamic ? fallback : retained);
     }
   }
   final result = removeProxyChainNode(

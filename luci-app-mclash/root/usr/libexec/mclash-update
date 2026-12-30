@@ -5,6 +5,7 @@ CORE=/usr/bin/mihomo
 INIT=/etc/init.d/mclash
 UI=/usr/libexec/mclash-ui
 CONFIG=/etc/mclash/config.yaml
+RUNTIME=/var/run/mclash/runtime.yaml
 CURL=/usr/bin/curl
 TIMEOUT=/usr/libexec/mclash-timeout
 LOCK=/var/lock/mclash-ui.lock
@@ -18,15 +19,15 @@ progress() {
  printf '%s\t%s\t%s\n' "$1" "$2" "$3" > "$STATE.$$" && mv -f "$STATE.$$" "$STATE"
 }
 cleanup() {
- if [ "$SUCCESS" = 0 ] && [ "$SWAPPED" = 1 ]; then
-  [ "$WAS_RUNNING" = 0 ] || "$INIT" stop >/dev/null 2>&1 || true
+ if [ "$SUCCESS" = 0 ] && [ "$SWAPPED" = 1 ] &&
+    { [ "$WAS_RUNNING" = 0 ] || "$INIT" stop >/dev/null 2>&1; }; then
   if [ -n "$BACKUP" ] && [ -f "$BACKUP" ]; then
    mv -f "$BACKUP" "$CORE" && BACKUP='' && SWAPPED=0
   else rm -f "$CORE"; SWAPPED=0; fi
  fi
  if [ "$SUCCESS" = 0 ] && [ "$STOPPED" = 1 ] && [ "$WAS_RUNNING" = 1 ]; then
   if [ "$SWAPPED" = 0 ]; then
-   if "$INIT" start >/dev/null 2>&1 && wait_ready; then
+   if MCLASH_ROLLBACK_PROFILE="$WORK/previous-runtime.yaml" "$INIT" start >/dev/null 2>&1 && wait_ready; then
     progress error 100 "$FAILURE; Previous core restored; service is running again"
    else
     progress error 100 "$FAILURE; Previous core restored, but service restart failed; check the log"
@@ -163,9 +164,12 @@ case "$WAS_RUNNING" in true|false) ;; *) fail 'Invalid service state; existing c
 [ "$service_active" != true ] || [ "$WAS_RUNNING" = true ] || fail 'Service is starting or exiting; retry the core update later'
 [ "$WAS_RUNNING" = true ] && WAS_RUNNING=1 || WAS_RUNNING=0
 if [ "$WAS_RUNNING" = 1 ]; then
+ previous_profile="$RUNTIME"
+ [ -s "$previous_profile" ] || previous_profile="$CONFIG"
+ cp "$previous_profile" "$WORK/previous-runtime.yaml" || fail 'Failed to snapshot runtime configuration'
  progress running 75 'Stopping service; it will resume after the update…'
- STOPPED=1
  "$INIT" stop >/dev/null 2>&1 || fail 'Failed to stop service'
+ STOPPED=1
 else
  progress running 75 'Service is stopped; it will remain stopped after the update…'
 fi

@@ -80,28 +80,30 @@ async function main() {
   const Module=new Function('baseclass','E','_','ui','overrides','notifications',fs.readFileSync(__dirname+'/../htdocs/luci-static/resources/mclash/management.js','utf8'))(
    {extend:x=>function(){Object.assign(this,x);}},E,x=>x,{}, {call:()=>({actions:['addNode','host','prependProxy','groups','ruleProviders','rules']})},{show(){}});
   const manager=new Module().render(()=>'',async()=>'',()=>active);
-  manager.setRunning(true); assert.equal(buttons.length,7); assert.ok(buttons.every(n=>n.disabled));
+  manager.setRunning(true); assert.equal(buttons.length,5); assert.ok(buttons.every(n=>n.disabled));
+  assert.deepEqual(buttons.map(n=>n.attrs['aria-label']).sort(),['Add node','DNS management','Edit Host','Proxy group management','Rule management'].sort());
   manager.setRunning(false); assert.ok(buttons.every(n=>!n.disabled));
   active=true; await buttons[0].attrs.click({currentTarget:buttons[0]});
   assert.ok(!buttons[0].mclashBusy,'a running core blocks the operation before opening its modal');
  }
  {
   // Chain roles stay disjoint while editing, and only the front chain is ordered.
-  let dialog, saved;
+let dialog, saved;
   function E(tag,attrs,children) {
    const n={tag,attrs:attrs||{},children:children||[],checked:!!(attrs&&attrs.checked!=null),
     setAttribute(k,v){this.attrs[k]=v;},appendChild(c){this.children.push(c);},removeChild(c){this.children.splice(this.children.indexOf(c),1);}};
    Object.defineProperty(n,'firstChild',{get(){return this.children[0];}});
    Object.defineProperty(n,'textContent',{set(){this.children=[];}});return n;
   }
-  const summary={actions:['prependProxy'],nodes:['A','B','C','D'],chains:{'1':{front:['A'],frontTargets:['B']}},nextChainId:'2'};
+  const summary={actions:['prependProxy'],groups:[],managedGroups:[],nodes:['A','B','C','D'],chains:{'1':{front:['A'],frontTargets:['B']}},nextChainId:'2'};
   const Module=new Function('baseclass','E','_','ui','overrides','notifications',fs.readFileSync(__dirname+'/../htdocs/luci-static/resources/mclash/management.js','utf8'))(
    {extend:x=>function(){Object.assign(this,x);}},E,x=>x,{showModal(title,content){dialog=E('div',{},content);},hideModal(){}},
    {call(op,content,args){if(op==='summary')return summary;saved=args;return content;}},{show(message){throw new Error(message);}});
   const manager=new Module().render(()=>'',async()=>{},()=>false);
   function all(n){return typeof n==='object'&&n?[n,...(n.children||[]).flatMap(all)]:[];}
   async function click(n){await n.attrs.click({currentTarget:n});}
-  await click(all(manager.element).find(n=>n.attrs['aria-label']==='Proxy chains'));
+  await click(all(manager.element).find(n=>n.attrs['aria-label']==='Proxy group management'));
+  await click(all(dialog).find(n=>n.tag==='button'&&n.children[0]==='Proxy chains'));
   await click(all(dialog).find(n=>n.tag==='button'&&n.children[0]==='Edit'));
   const front=all(dialog).find(n=>n.attrs['aria-label']==='Pre-proxy nodes (in connection order)');
   const targets=all(dialog).find(n=>n.attrs['aria-label']==='Target nodes');
@@ -132,7 +134,7 @@ async function main() {
   assert.ok(!nodes.some(n=>n.attrs.class==='mclash-note'),'static update hints are removed');
  }
  const nodes = [], notifications = [], calls = [];
- let actualRunning = false, actualTransition = false, actualSession = 'first', runtimeText = null, rejectSave = false, networkArgs, controllerArgs, subscriptionArgs, domainRequest, resolutionArgs, modal, managerRunning, savedText = '# Mclash OpenWrt subscription-names: ["Old subscription","Old subscription 2"]\n# Mclash OpenWrt subscription-urls: ["https://example.org/one","https://example.org/two"]\n# Mclash OpenWrt subscription-prefixes: ["1-","2-"]\n# Mclash OpenWrt subscription-usage: [{"total":100},null]\n# Mclash chain-settings: {}\n# Mclash node-chain 1: {}\n# Mclash node-chains: {}\n# other comment\nmixed-port: 7890\n';
+ let actualRunning = false, actualTransition = false, actualSession = 'first', runtimeText = null, rejectSave = false, networkArgs, controllerArgs, subscriptionArgs, domainRequest, proxyRequest, resolutionArgs, modal, managerRunning, savedText = '# Mclash OpenWrt subscription-names: ["Old subscription","Old subscription 2"]\n# Mclash OpenWrt subscription-urls: ["https://example.org/one","https://example.org/two"]\n# Mclash OpenWrt subscription-prefixes: ["1-","2-"]\n# Mclash OpenWrt subscription-usage: [{"total":100},null]\n# Mclash chain-settings: {}\n# Mclash node-chain 1: {}\n# Mclash node-chains: {}\n# other comment\nmixed-port: 7890\n';
  function E(tag, attrs, children) {
   const node = {tag, attrs:attrs || {}, children:children || [], disabled:false, value:(attrs || {}).value || '', checked:false,style:{},
    addEventListener(type,fn) { (this.listeners || (this.listeners={}))[type]=fn; }, setAttribute(key,value) {this.attrs[key]=value;}, appendChild(child) {this.children.push(child);},removeChild(child) {this.children.splice(this.children.indexOf(child),1);}};
@@ -140,37 +142,51 @@ async function main() {
   if (tag==='textarea') node.value=(children || []).join('');
   nodes.push(node); return node;
  }
+ const staged = new Map();
  const file = {
   exec:async (path,args) => {
    assert.equal(path,'/usr/libexec/mclash-ui'); calls.push(args[0]);
-   if (args[0]==='status') return {code:0,stdout:JSON.stringify({installed:true,running:actualRunning,transition:actualTransition,session:actualSession,enabled:false,version:'test'})};
+   if (args[0]==='status') return {code:0,stdout:JSON.stringify({installed:true,running:actualRunning,active:actualRunning,transition:actualTransition,session:actualSession,enabled:false,version:'test'})};
    if (args[0].startsWith('probe-')) return {code:0,stdout:JSON.stringify({ok:true,ip_supported:false,latency:125})};
    if (args[0]==='devices') return {code:0,stdout:'{"devices":["br-lan","br-guest"]}'};
-   if (args[0]==='save' && rejectSave) return {code:1,stderr:'Configuration validation failed'};
+   if (['save','fetch-subscription','resolve-domains','api'].includes(args[0])) {
+    assert.match(args[1],/^[a-f0-9]{32}$/);
+    assert.ok(staged.has(args[1]));
+    const text=staged.get(args[1]);staged.delete(args[1]);
+    if (args[0]==='save') {
+     if (rejectSave) return {code:1,stderr:'Configuration validation failed'};
+     assert.match(text,/^# Mclash base-version: [a-f0-9]{64}\n/);
+     savedText=text.replace(/^.*\n/,'');
+    }
+   }
    if (args[0]==='read-runtime') return {code:0,stdout:actualRunning && runtimeText ? runtimeText : savedText};
    if (args[0]==='resolve-domains') return {code:0,stdout:'{"node.example":"203.0.113.5"}'};
    if (args[0]==='read-config') return {code:0,stdout:savedText};
+   if (args[0]==='read-config-versioned') return {code:0,stdout:'a'.repeat(64)+'\n'+savedText};
    if (args[0]==='fetch-subscription') return {code:0,stdout:'# Mclash subscription-usage: upload=10; download=20; total=100; expire=1893456000\nproxies: []\nrules: [MATCH,DIRECT]\n'};
    return {code:0,stdout:'<script>secret</script>'};
   },
   write:async (path,text,mode) => {
    assert.equal(mode,0o600);
-   if (path==='/etc/mclash/config.upload.yaml') {savedText=text; calls.push('write');}
-   else if (path==='/etc/mclash/domains.request.json') {domainRequest=JSON.parse(text);assert.deepEqual(domainRequest.domains,['node.example']);calls.push('resolve-request');}
-   else {assert.equal(path,'/etc/mclash/subscription.url'); calls.push('url');}
+   const match=/^(.*)\.([a-f0-9]{32})$/.exec(path);
+   assert.ok(match,path); assert.ok(!staged.has(match[2])); staged.set(match[2],text);
+   if (match[1]==='/etc/mclash/config.upload.yaml') calls.push('write');
+   else if (match[1]==='/etc/mclash/api.request.json') {proxyRequest=JSON.parse(text);calls.push('proxy-request');}
+   else {assert.equal(match[1],'/etc/mclash/domains.request.json');domainRequest=JSON.parse(text);assert.deepEqual(domainRequest.domains,['node.example']);calls.push('resolve-request');}
   }
  };
  const combos = [];
  const ui = {Combobox: function(value,choices) {assert.equal(typeof choices.hasOwnProperty,'function');this.element=E('input',{},[]);this.element.value=value;this.choices=choices;this.render=()=>this.element;this.getValue=()=>this.element.value;combos.push(this);},addNotification:(_title,element,type)=>notifications.push({element,type}),showModal:(title,children)=>{modal={title,children};},hideModal:()=>{modal=null;},
   tabs:{initTabGroup(panes) {assert.deepEqual(panes.map(n=>n.attrs['data-tab-title']),['Basic settings','Nodes and rules','Runtime configuration','Logs','Update core']);}}};
- const override = {call:(action,text,args)=>{if(action==='resolveNodes') {resolutionArgs=args;return text;} if(action==='formatNodes'||action==='nodeSource') return text; if(action==='nodeDomains') return ['node.example']; if(action==='network') {networkArgs=args;return text;} if(action==='controller') {controllerArgs=args;return text;} if(action==='subscriptionSources') return Array.from({length:args.count},(_,i)=>'retained airport '+String.fromCharCode(65+i)); if(action==='subscription') {subscriptionArgs=args;return text;}
+ const override = {call:(action,text,args)=>{if(action==='subscriptionChanges') return {added:['New node'],changed:['Node A'],deleted:[]}; if(action==='subscriptionProxy') {assert.equal(text,runtimeText);return {proxy:'socks5h://127.0.0.1:17890',credentials:'sample:runtime'};} if(action==='resolveNodes') {resolutionArgs=args;return text;} if(action==='formatNodes'||action==='nodeSource') return text; if(action==='nodeDomains') return ['node.example']; if(action==='network') {networkArgs=args;return text;} if(action==='controller') {controllerArgs=args;return text;} if(action==='subscriptionSources') return Array.from({length:args.count},(_,i)=>'retained airport '+String.fromCharCode(65+i)); if(action==='subscription') {subscriptionArgs=args;return text;}
+  if(action==='resetSubscription') {calls.push('reset-subscription');return 'mixed-port: 7890\nrules: ["MATCH,DIRECT"]\n';}
   if(text.includes('# active-dns-context')) return {controller:'127.0.0.1:9191',secret:'test-runtime-secret',fakeIpRanges:['198.51.100.1/24','fd00:1234::/64'],groups:[],nodes:['Node A','Node B']};
   return {controller:'0.0.0.0:9097',groups:[],nodes:['Node A','Node B']};}};
  const app = new Function('view','fs','ui','E','_','management','proxy','overrides','template','update','notice','L','probe','rpc',source)(
   {extend:x=>x},file,ui,E,(text,context)=>context==='mclash'?text:({Edit:'\u7f16\u8f91',Delete:'\u5220\u9664',Cancel:'\u53d6\u6d88',Save:'\u4fdd\u5b58'}[text]||text),{render:(_content,_save,getRunning)=>{managerRunning=getRunning;return {element:E('div'),refresh() {}};}},
   {render:()=>({element:E('div'),refresh() {}})},override,{text:'rules: [MATCH,DIRECT]'}, {render:()=>({element:E('div'),refresh:async()=>{}})}, {show:(message,type)=>notifications.push({message,type})}, {resource:path=>'/luci-static/resources/'+path}, {run:(_kind,_source,_command)=>_command('probe-'+_kind).then(JSON.parse)}, {declare:()=>async()=>({})});
  await app.load();
- app.render([JSON.stringify({installed:true,running:true,enabled:false}),savedText,'{"devices":["br-lan","br-guest"]}',{'mac':{name:'Laptop',ipaddrs:['192.168.10.100'],ip6addrs:['fd00::10']}}]);
+ app.render([JSON.stringify({installed:true,running:true,enabled:false}),'a'.repeat(64)+'\n'+savedText,'{"devices":["br-lan","br-guest"]}',{'mac':{name:'Laptop',ipaddrs:['192.168.10.100'],ip6addrs:['fd00::10']}}]);
  const click=async label=>{
   const node=nodes.filter(n=>n.tag==='button' && (n.attrs['aria-label']===label || n.children[0]===label)).at(-1);
   assert.ok(node,label+' must exist'); await node.attrs.click({currentTarget:node});
@@ -189,11 +205,12 @@ async function main() {
  assert.ok(nodes.filter(n=>n.attrs.class==='btn cbi-button cbi-button-action mclash-rule-arrow').every(n=>n.attrs['data-prefix']==='Configure '),'every settings tile has an English Configure label');
  const configPane=nodes.find(n=>n.attrs['data-tab']==='config'); assert.ok(configPane.children.includes(nodes.find(n=>n.tag==='pre')));
  assert.doesNotMatch(nodes.find(n=>n.tag==='pre').children[0],/chain-settings|node-chain|subscription-prefixes|subscription-usage/);
- assert.match(nodes.find(n=>n.tag==='pre').children[0],/# Mclash OpenWrt subscription-names: \["1-Old subscription","2-Old subscription 2"\]/);
+ assert.equal(nodes.find(n=>n.tag==='pre').children[0].split('\n').filter(line=>line.startsWith('# Mclash ')).join('\n'),'# Mclash VMess HTTP/WS Host: ""');
+ assert.match(savedText,/# Mclash OpenWrt subscription-names:/,'preview filtering must not erase saved metadata');
  assert.match(nodes.find(n=>n.tag==='pre').children[0],/# other comment\nmixed-port: 7890/);
  const originalText=savedText; savedText='# Mclash chain-settings: {}\n# Mclash node-chain 2: {}\nfresh runtime config'; calls.length=0; configPane.listeners['cbi-tab-active']();
- await new Promise(resolve=>setImmediate(resolve)); assert.ok(calls.includes('read-config'));
- assert.equal(nodes.find(n=>n.tag==='pre').textContent,'fresh runtime config'); savedText=originalText;
+ await new Promise(resolve=>setImmediate(resolve)); assert.ok(calls.includes('read-config-versioned'));
+ assert.equal(nodes.find(n=>n.tag==='pre').textContent,'# Mclash VMess HTTP/WS Host: ""\nfresh runtime config'); savedText=originalText;
  configPane.listeners['cbi-tab-active'](); await new Promise(resolve=>setImmediate(resolve));
  assert.ok(!nodes.some(n=>n.tag==='button' && n.children[0]==='Restart service'),'restart control is absent');
  assert.ok(!nodes.some(n=>n.tag==='button' && n.children[0]==='Refresh configuration'),'config refreshes on tab activation');
@@ -219,6 +236,8 @@ async function main() {
  calls.length=0;
  await click('Capture mode');
  assert.equal(modal.title,'Capture mode');
+ const stackControl=nodes.filter(n=>n.tag==='select'&&n.attrs['aria-label']==='TUN stack').at(-1);
+ assert.deepEqual(stackControl.children.map(n=>n.children[0]),['Mixed','System','gVisor','MIPS']);
  const mode=nodes.find(n=>n.tag==='select' && n.attrs['aria-label']==='Capture mode'); mode.value='tproxy';
  await click('Save');
  assert.deepEqual(networkArgs,{mode:'tproxy',interfaces:['br-lan'],lan:true,access:[],router:true,ipv6:false,stack:'mixed'});
@@ -241,6 +260,24 @@ async function main() {
  const choices=nodes.filter(n=>n.tag==='label'); assert.ok(choices.some(n=>n.children.includes('br-guest')));
  choices.find(n=>n.children.includes('br-guest')).children[0].checked=true;
  await click('Save'); assert.deepEqual(networkArgs.interfaces.slice().sort(),['br-guest','br-lan']);
+ await click('Boot delay start');
+ assert.equal(modal.title,'Boot delay start');
+ const delayBox=nodes.filter(n=>n.tag==='input'&&n.attrs['aria-label']==='Enable boot delay start').at(-1);
+ const delaySeconds=nodes.filter(n=>n.tag==='input'&&n.attrs['aria-label']==='Delay time (s)').at(-1);
+ assert.equal(delayBox.checked,false);
+ assert.equal(delaySeconds.value,'60');
+ assert.equal(delaySeconds.disabled,true);
+ delayBox.checked=true; delayBox.listeners.change();
+ assert.equal(delaySeconds.disabled,false);
+ delaySeconds.value='0'; await click('Save'); assert.equal(notifications.at(-1).type,'error');
+ delaySeconds.value='3601'; await click('Save'); assert.equal(notifications.at(-1).type,'error');
+ delaySeconds.value='12.5'; await click('Save'); assert.equal(notifications.at(-1).type,'error');
+ delaySeconds.value='45'; await click('Save'); assert.equal(networkArgs.bootDelay,45);
+ await click('Boot delay start');
+ assert.equal(nodes.filter(n=>n.tag==='input'&&n.attrs['aria-label']==='Enable boot delay start').at(-1).checked,true);
+ assert.equal(nodes.filter(n=>n.tag==='input'&&n.attrs['aria-label']==='Delay time (s)').at(-1).value,'45');
+ nodes.filter(n=>n.tag==='input'&&n.attrs['aria-label']==='Enable boot delay start').at(-1).checked=false;
+ await click('Save'); assert.equal(networkArgs.bootDelay,undefined);
  rejectSave=true; await click('Capture mode'); await click('Save'); assert.equal(notifications.at(-1).type,'error'); rejectSave=false;
  await click('Manage subscriptions');
  assert.equal(modal.title,'Subscriptions');
@@ -251,6 +288,17 @@ async function main() {
  assert.deepEqual(airportRows().map(n=>n.children[0].children[0]),['1-Old subscription','2-Old subscription 2']);
  assert.ok(text(airportRows()[0]).includes('Remaining traffic: Unknown'));
  assert.deepEqual(airportRows()[0].children.filter(n=>n.tag==='button').map(n=>n.children[0]),['Edit','↓','Update','Delete']);
+ const originalCall=override.call;
+ override.call=function(action,...args) {
+  if(action==='subscriptionSources') throw new Error('Unable to reliably identify subscription node ownership');
+  return originalCall(action,...args);
+ };
+ calls.length=0;await airportClick(0,'Update');
+ assert.ok(!calls.includes('fetch-subscription'));
+ calls.length=0;await click('Update all subscriptions');
+ assert.equal(calls.filter(c=>c==='fetch-subscription').length,2);
+ assert.ok(calls.includes('save'));
+ override.call=originalCall;
  await airportClick(0,'Edit');
  assert.deepEqual(modal.children.flatMap(modalNodes).filter(n=>n.tag==='button').map(n=>n.children[0]),['Cancel','Save']);
  const airportName=airportInputs('Subscription name')[0],airportUrl=airportInputs('Subscription URL')[0];
@@ -261,6 +309,7 @@ async function main() {
  calls.length=0;await click('Save');assert.equal(calls.filter(c=>c==='fetch-subscription').length,1);
  assert.match(savedText,/# Mclash OpenWrt subscription-names: \["Subscription A","Subscription B"\]/);
  calls.length=0;await airportClick(0,'Update');assert.equal(calls.filter(c=>c==='fetch-subscription').length,1);
+ await click('Changes');assert.equal(modal.title,'Subscription changes');assert.ok(text(modal).includes('New node'));await click('Back');assert.equal(modal.title,'Subscriptions');
  assert.equal(subscriptionArgs.sources[1],'retained airport B');
  assert.equal(subscriptionArgs.allowEmpty,false,'ordinary updates retain empty-group validation');
  assert.ok(text(airportRows()[0]).includes('Remaining traffic: 70 B'));
@@ -306,6 +355,19 @@ async function main() {
  assert.equal(nodes.filter(n=>n.attrs['aria-label']==='Proxy node').at(-1).value,'Node B');
  nodes.filter(n=>n.attrs['aria-label']==='Routing policy').at(-1).value='default';
  await click('Save');assert.equal(networkArgs.accessPolicies,undefined);
+ await click('Proxy scope');
+ const sourceMode=nodes.filter(n=>n.attrs['aria-label']==='Routing policy').at(-1);
+ sourceMode.value='rules';sourceMode.listeners.change();
+ const sourceEditor=nodes.filter(n=>n.tag==='textarea'&&n.attrs['aria-label']==='Source rules').at(-1);
+ assert.equal(sourceEditor.style.display,'');sourceEditor.value='DOMAIN-SUFFIX,netflix.com,Node A\nMATCH,Node B';
+ await click('Save');
+ assert.deepEqual(networkArgs.accessSubRules['192.168.10.0/24'],['DOMAIN-SUFFIX,netflix.com,Node A','MATCH,Node B']);
+ assert.equal(networkArgs.accessPolicies,undefined);
+ await click('Proxy scope');
+ assert.equal(nodes.filter(n=>n.attrs['aria-label']==='Routing policy').at(-1).value,'rules');
+ assert.match(nodes.filter(n=>n.tag==='textarea'&&n.attrs['aria-label']==='Source rules').at(-1).value,/netflix/);
+ nodes.filter(n=>n.attrs['aria-label']==='Routing policy').at(-1).value='default';
+ await click('Save');assert.equal(networkArgs.accessSubRules,undefined);
 
  actualRunning=true; await nodes.find(n=>n.attrs['data-tab']==='settings').listeners['cbi-tab-active']();
  assert.ok(text(routerTile()).includes('Enabled')); assert.ok(!routerTile().className.includes('mclash-inactive'),'running TProxy restores effective state');
@@ -316,6 +378,10 @@ async function main() {
  const frozenPreview=nodes.find(n=>n.tag==='pre').textContent;
  await airportClick(0,'Update');
  assert.ok(calls.includes('fetch-subscription'),'running subscriptions can update');
+ assert.equal(proxyRequest.proxy,'socks5h://127.0.0.1:17890');
+ assert.equal(proxyRequest.credentials,'sample:runtime');
+ assert.match(proxyRequest.url,/^https:\/\/example\.org\//);
+ assert.ok(calls.indexOf('read-runtime')<calls.indexOf('fetch-subscription'));
  runtimeText='# active-dns-context\n'+runtimeText;
  await airportClick(0,'Edit');airportInputs('Resolve node domains to IP')[0].checked=true;await click('Save');
  assert.deepEqual(domainRequest.controller,{port:9191,secret:'test-runtime-secret'},'DNS uses runtime controller rather than saved pending settings');
@@ -327,7 +393,7 @@ async function main() {
  await nodes.find(n=>n.attrs['data-tab']==='config').listeners['cbi-tab-active']();
  await new Promise(resolve=>setImmediate(resolve));
  assert.equal(nodes.find(n=>n.tag==='pre').textContent,frozenPreview,'runtime preview remains on the current session');
- runtimeText=savedText;actualSession='second';await click('Manage subscriptions');
+ runtimeText=savedText.replace('mixed-port: 7890','mixed-port: 17890');actualSession='second';await click('Manage subscriptions');
  assert.notEqual(nodes.find(n=>n.tag==='pre').textContent,frozenPreview,'a new core session refreshes the runtime snapshot');
  actualTransition=true;await click('Manage subscriptions');
  assert.equal(notifications.at(-1).type,'error','transition still protects configuration');
@@ -342,6 +408,16 @@ async function main() {
  calls.length=0; actualRunning=true; await click('Start / stop'); assert.ok(!calls.includes('stop'),'first click only arms stop confirmation');
  assert.equal(nodes.find(n=>n.attrs['aria-label']==='Start / stop').attrs.title,'Click again to stop the service');
  await click('Start / stop'); assert.equal(calls.filter(c=>c==='stop').length,1,'second click stops the running service');
- console.log('Frontend checks passed: deferred saves, runtime preview, per-subscription DNS and transition protection');
+ await click('Manage subscriptions');await airportClick(1,'Delete');
+ const runningBeforeDelete=runtimeText, savedBeforeDelete=savedText;calls.length=0;
+ await airportClick(0,'Delete');assert.equal(modal.title,'Delete subscription configuration');
+ assert.ok(!calls.includes('write'));await click('Cancel');assert.equal(savedText,savedBeforeDelete);
+ await airportClick(0,'Delete');await click('Confirm deletion');
+ assert.equal(airportRows().length,0);assert.ok(calls.includes('reset-subscription'));
+ assert.equal(runtimeText,runningBeforeDelete,'deletion keeps the active snapshot');
+ await click('Add subscription');airportInputs('Subscription name')[0].value='Fresh';airportInputs('Subscription URL')[0].value='https://example.org/fresh';
+ await click('Save');assert.equal(subscriptionArgs.refresh,false,'adding after the final deletion uses the current template');
+ assert.equal(airportRows().length,1);
+ console.log('Frontend checks passed: deferred saves, runtime preview, safe subscription reset and fresh re-add');
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

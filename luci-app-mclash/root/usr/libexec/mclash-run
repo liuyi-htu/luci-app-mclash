@@ -10,6 +10,7 @@ STATE=/var/run/mclash
 child=''
 logchild=''
 pipe=''
+starting_token=''
 LOG=/usr/libexec/mclash-log
 mode=''
 service_log() { logger -t mclash "$1"; "$LOG" append-service "$1" || true; }
@@ -33,13 +34,23 @@ cleanup() {
 		wait "$logchild" 2>/dev/null || true
 	fi
 	[ -z "$pipe" ] || rm -f "$pipe"
-	rm -f "$STATE/core.pid" "$STATE/starting"
+	if [ -n "$child" ] && [ "$(cat "$STATE/core.pid" 2>/dev/null)" = "$child" ]; then
+		rm -f "$STATE/core.pid"
+	fi
+	if [ -n "$starting_token" ] && [ "$(cat "$STATE/starting" 2>/dev/null)" = "$starting_token" ]; then
+		rm -f "$STATE/starting"
+	fi
+	read -r recorded_pid _ 2>/dev/null < "$STATE/run.pid" || recorded_pid=''
+	[ "$recorded_pid" != "$$" ] || rm -f "$STATE/run.pid"
 	if [ "$cleanup_failed" = 0 ]; then service_log 'Service stopped'; else service_log 'Stop failed: capture or controller cleanup is incomplete'; fi
 	"$LOG" separator-service || true
 }
 trap cleanup EXIT
 trap 'exit 0' HUP INT TERM
 mkdir -p "$STATE"
+run_stamp="$(sed 's/^.*) //' "/proc/$$/stat" 2>/dev/null | awk '{print $20}')"
+printf '%s %s\n' "$$" "$run_stamp" > "$STATE/run.pid.$$" && mv -f "$STATE/run.pid.$$" "$STATE/run.pid"
+[ ! -f "$STATE/starting" ] || starting_token="$(cat "$STATE/starting" 2>/dev/null)"
 "$NETWORK" check || { service_log 'Capture environment check failed; check the service log'; exit 1; }
 mode="$(sed -n 's/^# Mclash OpenWrt capture: //p' "$CONFIG" | jsonfilter -e '@.mode' 2>/dev/null)"
 # Controller conflicts must be detected even when transparent capture is off.
@@ -52,12 +63,26 @@ if [ -n "$controller_port" ]; then
   service_log 'Controller port is already in use; change external-controller'; exit 1
  fi
 fi
-case "$mode" in tun|tproxy)
-	# Do not mistake another service's listener for the core becoming ready.
-	if awk '$2 ~ /:(041D|1ED5)$/ {found=1} END {exit !found}' /proc/net/tcp /proc/net/udp /proc/net/tcp6 /proc/net/udp6; then
-		service_log 'DNS 1053 or TProxy 7893 is already in use'; exit 1
-	fi
-	;;
+case "$mode" in
+	tun)
+		# TUN mode with tproxy-port: 0 does not bind 7893; only check listeners actually used.
+		tproxy_port="$(awk '$1 == "tproxy-port:" {gsub(/["\047]/, "", $2); print $2; exit}' "$CONFIG")"
+		if awk '$2 ~ /:041D$/ {found=1} END {exit !found}' /proc/net/tcp /proc/net/udp /proc/net/tcp6 /proc/net/udp6; then
+			service_log 'DNS 1053 is already in use'; exit 1
+		fi
+		if [ "${tproxy_port:-0}" != 0 ]; then
+			tproxy_hex="$(printf '%04X' "$tproxy_port" 2>/dev/null || printf '1ED5')"
+			if awk -v port="$tproxy_hex" '$2 ~ (":" port "$") {found=1} END {exit !found}' /proc/net/tcp /proc/net/udp /proc/net/tcp6 /proc/net/udp6; then
+				service_log "TProxy $tproxy_port is already in use"; exit 1
+			fi
+		fi
+		;;
+	tproxy)
+		# Do not mistake another service's listener for the core becoming ready.
+		if awk '$2 ~ /:(041D|1ED5)$/ {found=1} END {exit !found}' /proc/net/tcp /proc/net/udp /proc/net/tcp6 /proc/net/udp6; then
+			service_log 'DNS 1053 or TProxy 7893 is already in use'; exit 1
+		fi
+		;;
 esac
 "$DASHBOARD" up || { service_log 'Controller setup failed'; exit 1; }
 pipe="$STATE/log.$$.fifo"
@@ -85,7 +110,10 @@ if [ "$mode" = tun ] || [ "$mode" = tproxy ]; then
 	if [ "$ready" != 1 ]; then service_log 'Capture listener readiness failed'; exit 1; fi
 	"$NETWORK" up || { service_log 'Failed to apply capture; check the service log'; exit 1; }
 fi
-rm -f "$STATE/starting"
+if [ -n "$starting_token" ] && [ "$(cat "$STATE/starting" 2>/dev/null)" = "$starting_token" ]; then
+	rm -f "$STATE/starting"
+fi
+starting_token=''
 service_log "Startup complete, capture mode: ${mode:-none}"
 [ "$mode" != none ] || service_log 'Automatic capture disabled; router and LAN transparent proxying disabled; no capture firewall rules applied'
 "$LOG" separator-service || true

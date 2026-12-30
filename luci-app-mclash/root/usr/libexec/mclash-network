@@ -4,6 +4,9 @@ umask 077
 CONFIG=/etc/mclash/config.yaml
 [ ! -s /var/run/mclash/runtime.yaml ] || CONFIG=/var/run/mclash/runtime.yaml
 STATE=/var/run/mclash
+LOCK="$STATE/network.lock"
+. /usr/libexec/mclash-lock
+ACTION=''
 NFT=/usr/sbin/nft
 IP=/sbin/ip
 FWIN=/usr/share/nftables.d/chain-pre/input/90-mclash.nft
@@ -81,8 +84,8 @@ load() {
 }
 lock() {
 	mkdir -p "$STATE"
-	mkdir "$STATE/network.lock" 2>/dev/null || fail 'A capture operation is in progress'
-	trap 'rmdir "$STATE/network.lock" 2>/dev/null' EXIT
+	mclash_lock_acquire "$ACTION" || fail 'A capture operation is in progress'
+	trap 'mclash_lock_release' EXIT
 	trap 'exit 1' HUP INT TERM
 }
 remove_fw_rules() {
@@ -175,6 +178,8 @@ write_rules() {
 	fi
 	FILTER6=''
 	[ "$LAN_PROXY" = 1 ] || FILTER6='ip6 saddr @access6 '
+	PROTECT_PORTS='1053'
+	[ "$MODE" != tproxy ] || PROTECT_PORTS='{ 7893, 1053 }'
 	cat > "$STATE/network.nft" <<RULES
 table inet mclash {
 $ACCESS_SETS
@@ -182,7 +187,7 @@ $ACCESS_SETS
     type filter hook prerouting priority -160; policy accept;
     meta mark 0x167 return
     ct direction reply return
-    iifname != $LAN iifname != "lo" meta l4proto { tcp, udp } th dport { 7893, 1053 } fib daddr type local drop
+    iifname != $LAN iifname != "lo" meta l4proto { tcp, udp } th dport $PROTECT_PORTS fib daddr type local drop
 RULES
 	if [ "$IPV6" = 0 ] && [ "$LAN_CAPTURE" = 1 ]; then
 		cat >> "$STATE/network.nft" <<RULES
@@ -282,7 +287,7 @@ up() {
 	check ready
 	# Claim only the named table and exact policy route before any mutation.
 	printf '%s\n' "$MODE" > "$STATE/network.owned"
-	trap 'down; rmdir "$STATE/network.lock" 2>/dev/null' EXIT
+	trap 'down; mclash_lock_release' EXIT
 	set -e
 	write_rules
 	set +e
@@ -298,7 +303,7 @@ up() {
 	done
 	"$NFT" -f "$STATE/network.nft" || fail 'Failed to apply nftables capture rules'
 	printf '%s\n' "$MODE" > "$STATE/network.ready"
-	trap 'rmdir "$STATE/network.lock" 2>/dev/null' EXIT
+	trap 'mclash_lock_release' EXIT
 	local router_status=Disabled ipv6_status=Disabled
 	[ "$ROUTER" != 1 ] || router_status=Enabled
 	[ "$IPV6" != 1 ] || ipv6_status=Enabled
@@ -311,6 +316,7 @@ up() {
 	network_log 'Capture firewall rules and policy routes applied'
 }
 [ "$#" = 1 ] || fail 'Invalid arguments'
+ACTION="$1"
 lock
 case "$1" in
 	check) down || fail 'Unable to remove previous capture rules'; load; check ;;

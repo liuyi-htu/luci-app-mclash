@@ -606,8 +606,16 @@ msgid "Inactive"
 msgstr "未生效"
 
 msgctxt "mclash"
-msgid "Include DIRECT"
-msgstr "包含 DIRECT"
+msgid "Built-in policies"
+msgstr "内置策略"
+
+msgctxt "mclash"
+msgid "No nodes match %s; adjust the regex or add a built-in policy"
+msgstr "%s 未匹配到节点，请调整正则表达式或添加内置策略"
+
+msgctxt "mclash"
+msgid "Proxy group has no nodes; adjust the regex or add a built-in policy"
+msgstr "代理组没有节点，请调整正则表达式或添加内置策略"
 
 msgctxt "mclash"
 msgid "Incompatible configuration YAML or field format"
@@ -2016,3 +2024,437 @@ msgstr "无法保存运行配置快照"
 msgctxt "mclash"
 msgid "Failed to resolve node domains"
 msgstr "无法解析节点域名"
+
+msgctxt "mclash"
+msgid "Leave empty to remove VMess HTTP / WS Host headers and the saved override."
+msgstr "留空可删除 VMess HTTP / WS 的 Host 请求头及已保存的覆盖设置。"
+
+msgctxt "mclash"
+msgid "Leave empty for any status"
+msgstr "留空不限状态码"
+
+msgctxt "mclash"
+msgid "Switch tolerance (milliseconds)"
+msgstr "切换容差（毫秒）"
+
+msgctxt "mclash"
+msgid "Load balancing strategy"
+msgstr "负载均衡策略"
+
+msgctxt "mclash"
+msgid "Test timeout (milliseconds)"
+msgstr "检测超时（毫秒）"
+
+msgctxt "mclash"
+msgid "Lazy health checks"
+msgstr "懒检测"
+
+msgctxt "mclash"
+msgid "Expected HTTP status"
+msgstr "期望 HTTP 状态码"
+
+msgctxt "mclash"
+msgid "Enter a valid HTTP or HTTPS test URL"
+msgstr "请输入有效的 HTTP 或 HTTPS 测速地址"
+
+msgctxt "mclash"
+msgid "The test timeout must be a positive integer"
+msgstr "检测超时须为正整数"
+
+msgctxt "mclash"
+msgid "Invalid expected status; use 204, 200/204, 200-299, * or leave empty"
+msgstr "期望状态码无效，请填写 204、200/204、200-299、* 或留空"
+
+msgctxt "mclash"
+msgid "Switch tolerance must be a non-negative integer"
+msgstr "切换容差须为非负整数"
+
+msgctxt "mclash"
+msgid "Delete subscription configuration"
+msgstr "删除订阅配置"
+
+msgctxt "mclash"
+msgid "Confirm deletion"
+msgstr "确认删除"
+
+msgctxt "mclash"
+msgid "Deleting the last subscription resets its nodes, rules, groups, DNS, Host and proxy chains to the current defaults. Router capture and connection settings are retained; source node policies return to Default. Running traffic changes only on the next start."
+msgstr "删除最后一个订阅会将节点、规则、代理组、DNS、Host 和代理链重置为当前默认配置。保留路由器接管及连接设置，按源指定的节点策略恢复为默认。正在运行的流量仅在下次启动后改变。"
+
+msgctxt "mclash"
+msgid "Create node"
+msgstr "创建节点"
+
+msgctxt "mclash"
+msgid "Manual node"
+msgstr "手动节点"
+
+msgctxt "mclash"
+msgid "Protocol"
+msgstr "协议"
+
+msgctxt "mclash"
+msgid "Additional field"
+msgstr "添加字段"
+
+msgctxt "mclash"
+msgid "Share node"
+msgstr "分享节点"
+
+msgctxt "mclash"
+msgid "Mihomo YAML"
+msgstr "Mihomo YAML"
+
+msgctxt "mclash"
+msgid "Share link"
+msgstr "分享链接"
+
+msgctxt "mclash"
+msgid "Back"
+msgstr "返回"
+
+msgctxt "mclash"
+msgid "Use YAML to preserve all node options."
+msgstr "使用 YAML 可保留节点的全部参数。"
+
+msgctxt "mclash"
+msgid "Complex fields use JSON. VMess HTTP/WS Host follows the saved Host setting; existing headers are preserved."
+msgstr "复杂字段使用 JSON。VMess HTTP/WS 的 Host 遵循已保存的 Host 设置，保留已有请求头。"
+
+msgctxt "mclash"
+msgid "Enter an integer for"
+msgstr "请输入整数："
+
+msgctxt "mclash"
+msgid "Enter valid JSON for"
+msgstr "请输入有效的 JSON："
+
+msgctxt "mclash"
+msgid "Node IP filter"
+msgstr "节点 IP 筛选"
+
+msgctxt "mclash"
+msgid "Node ports (comma separated)"
+msgstr "节点端口（逗号分隔）"
+
+msgctxt "mclash"
+msgid "Enter ports between 1 and 65535, separated by commas"
+msgstr "请输入 1–65535 之间的端口，以逗号分隔"
+
+msgctxt "mclash"
+msgid "Invalid IP filter or port list"
+msgstr "IP 筛选或端口列表无效"
+
+msgctxt "mclash"
+msgid "Manual node changed; reopen the editor"
+msgstr "手动节点已变化，请重新打开编辑"
+
+msgctxt "mclash"
+msgid "Enter a node name"
+msgstr "请输入节点名称"
+
+msgctxt "mclash"
+msgid "Node name conflicts with an existing node, group or built-in policy"
+msgstr "节点名称与现有节点、代理组或内置策略重复"
+
+msgctxt "mclash"
+msgid "Select a node protocol"
+msgstr "请选择节点协议"
+
+msgctxt "mclash"
+msgid "Enter a valid server address"
+msgstr "请输入有效的服务器地址"
+
+msgctxt "mclash"
+msgid "Node changed; reopen the editor"
+msgstr "节点已变化，请重新打开编辑"
+
+msgctxt "mclash"
+msgid "A node name referenced by rules must not contain commas"
+msgstr "规则引用的节点名称不能包含逗号"
+
+msgctxt "mclash"
+msgid "Runtime configuration has no local proxy port"
+msgstr "运行配置没有可用的本机代理端口"
+
+msgctxt "mclash"
+msgid "Runtime proxy settings are missing"
+msgstr "缺少运行时代理设置"
+
+msgctxt "mclash"
+msgid "Invalid runtime proxy endpoint"
+msgstr "运行时代理地址无效"
+
+msgctxt "mclash"
+msgid "Invalid proxy authentication"
+msgstr "代理认证无效"
+
+msgctxt "mclash"
+msgid "Unable to create proxy settings file"
+msgstr "无法创建代理设置文件"
+
+msgctxt "mclash"
+msgid "No nodes match %s; adjust the IP filter or regex, or add a built-in policy"
+msgstr "%s 未匹配到节点，请调整 IP 筛选或正则表达式，或添加内置策略"
+msgctxt "mclash"
+msgid "Rule providers"
+msgstr "规则集"
+
+msgctxt "mclash"
+msgid "Restore default rules"
+msgstr "恢复默认规则"
+
+msgctxt "mclash"
+msgid "Replace routing rules with lightweight defaults? Nodes and capture settings are retained."
+msgstr "将分流规则替换为轻量默认规则？保留节点和接管设置。"
+
+msgctxt "mclash"
+msgid "Confirm"
+msgstr "确认"
+msgctxt "mclash"
+msgid "Download via"
+msgstr "下载代理"
+
+msgctxt "mclash"
+msgid "Invalid download proxy"
+msgstr "下载代理无效"
+
+msgctxt "mclash"
+msgid "Keep exactly one MATCH fallback rule"
+msgstr "必须保留一条 MATCH 兜底规则"
+msgctxt "mclash"
+msgid "Leave empty to clear"
+msgstr "留空清除"
+
+msgctxt "mclash"
+msgid "Disable referencing rules first"
+msgstr "请先关闭引用该规则集的规则"
+msgctxt "mclash"
+msgid "Delete the last subscription and reset profile defaults?"
+msgstr "删除最后一个订阅并重置配置？"
+msgctxt "mclash"
+msgid "Chain proxy"
+msgstr "链式代理"
+
+msgctxt "mclash"
+msgid "Upstream proxy"
+msgstr "前置代理"
+
+msgctxt "mclash"
+msgid "Select an upstream proxy"
+msgstr "请选择前置代理"
+
+msgctxt "mclash"
+msgid "Upstream creates a proxy group cycle"
+msgstr "前置代理与代理组形成循环"
+msgctxt "mclash"
+msgid "Invalid upstream for proxy group %s"
+msgstr "代理组 %s 的前置代理无效"
+
+msgctxt "mclash"
+msgid "Proxy group %s has no chainable members"
+msgstr "代理组 %s 没有可使用链式代理的节点"
+msgctxt "mclash"
+msgid "Source rules"
+msgstr "独立规则"
+
+msgctxt "mclash"
+msgid "Enter source rules"
+msgstr "请输入独立规则"
+
+msgctxt "mclash"
+msgid "Invalid source rules"
+msgstr "独立规则无效"
+
+msgctxt "mclash"
+msgid "Enter one source rule per line"
+msgstr "每行填写一条独立规则"
+
+msgctxt "mclash"
+msgid "Source rules must end with one MATCH rule"
+msgstr "独立规则必须以一条 MATCH 规则结尾"
+
+msgctxt "mclash"
+msgid "Invalid source rule"
+msgstr "独立规则格式无效"
+
+msgctxt "mclash"
+msgid "Source rule target does not exist"
+msgstr "独立规则目标不存在"
+msgctxt "mclash"
+msgid "Added"
+msgstr "新增"
+
+msgctxt "mclash"
+msgid "Changed"
+msgstr "变动"
+
+msgctxt "mclash"
+msgid "Deleted"
+msgstr "删除"
+
+msgctxt "mclash"
+msgid "Changes"
+msgstr "变更"
+
+msgctxt "mclash"
+msgid "Subscription changes"
+msgstr "订阅变更"
+
+msgctxt "mclash"
+msgid "Node is still used as an upstream proxy"
+msgstr "节点仍被用作前置代理"
+msgctxt "mclash"
+msgid "Edit this group in Proxy chains"
+msgstr "请在链式节点中编辑此组"
+
+msgctxt "mclash"
+msgid "Restore default proxy groups"
+msgstr "恢复默认代理组"
+
+msgctxt "mclash"
+msgid "Boot delay start"
+msgstr "开机延迟启动"
+
+msgctxt "mclash"
+msgid "Enable boot delay start"
+msgstr "启用开机延迟启动"
+
+msgctxt "mclash"
+msgid "Delay time (s)"
+msgstr "延迟启动时间（s）"
+
+msgctxt "mclash"
+msgid "Boot delay must be an integer between 1 and 3600 seconds"
+msgstr "开机延迟时间必须为 1 到 3600 之间的整数（秒）"
+
+msgctxt "mclash"
+msgid "Boot delay enabled: waiting %ss before starting"
+msgstr "开机延迟启动：等待 %s 秒后启动"
+
+msgctxt "mclash"
+msgid "Node is still referenced by global via node: %s; source rules: %s"
+msgstr "节点仍被全局经节点引用：%s；来源规则引用：%s"
+
+msgctxt "mclash"
+msgid "Node is still referenced by global via node: %s"
+msgstr "节点仍被全局经节点引用：%s"
+
+msgctxt "mclash"
+msgid "Node is still referenced by source rules: %s"
+msgstr "节点仍被来源规则引用：%s"
+
+msgctxt "mclash"
+msgid "Rule provider is still referenced by source rules: %s"
+msgstr "规则提供者仍被来源规则引用：%s"
+
+msgctxt "mclash"
+msgid "Rule provider is still referenced by DNS; remove the DNS reference first"
+msgstr "规则提供者仍被 DNS 引用，请先移除 DNS 引用"
+
+msgctxt "mclash"
+msgid "Node is still referenced by rules: %s"
+msgstr "节点仍被规则引用：%s"
+
+msgctxt "mclash"
+msgid "Node is still referenced by sub-rules: %s"
+msgstr "节点仍被子规则引用：%s"
+
+msgctxt "mclash"
+msgid "Node %s was removed from the subscription but is still referenced by disabled rule %s; update the rules first; original configuration retained"
+msgstr "节点 %s 已从订阅中移除，但仍被停用规则 %s 引用；请先更新规则，已保留原配置"
+msgctxt "mclash"
+msgid "Group is used by"
+msgstr "代理组仍被使用"
+
+msgctxt "mclash"
+msgid "Node"
+msgstr "节点"
+
+msgctxt "mclash"
+msgid "Listener"
+msgstr "监听器"
+
+msgctxt "mclash"
+msgid "Proxy provider"
+msgstr "节点订阅源"
+
+msgctxt "mclash"
+msgid "Rules"
+msgstr "规则"
+
+msgctxt "mclash"
+msgid "Sub-rules"
+msgstr "子规则"
+
+msgctxt "mclash"
+msgid "DNS"
+msgstr "DNS"
+
+msgctxt "mclash"
+msgid "Configuration was modified elsewhere; reload and retry"
+msgstr "配置已在其他地方被修改，请重新加载后再试"
+
+msgctxt "mclash"
+msgid "Invalid configuration version"
+msgstr "配置版本无效"
+
+msgctxt "mclash"
+msgid "Invalid runtime proxy bind address"
+msgstr "运行配置中的代理监听地址无效"
+
+msgctxt "mclash"
+msgid "Unable to reliably identify subscription node ownership; re-download all subscriptions; original configuration retained"
+msgstr "无法可靠识别订阅节点归属，请重新下载全部订阅；原配置已保留"
+
+msgctxt "mclash"
+msgid "Node is still referenced by node dialer-proxy: %s"
+msgstr "节点仍被其他节点的 dialer-proxy 引用：%s"
+
+msgctxt "mclash"
+msgid "Node is still referenced by: %s"
+msgstr "节点仍被以下位置引用：%s"
+
+msgctxt "mclash"
+msgid "Duplicate subscription node name: %s"
+msgstr "订阅节点名称重复：%s"
+
+msgctxt "mclash"
+msgid "Update all subscriptions"
+msgstr "更新全部订阅"
+
+msgctxt "mclash"
+msgid "Missing rule provider: %s"
+msgstr "缺少规则集：%s"
+
+msgctxt "mclash"
+msgid "Proxy provider %s was not found"
+msgstr "未找到节点订阅源 %s"
+
+msgctxt "mclash"
+msgid "Group %s is used by: %s"
+msgstr "代理组 %s 仍被使用：%s"
+
+msgctxt "mclash"
+msgid "Enter %s"
+msgstr "请填写 %s"
+
+msgctxt "mclash"
+msgid "LAN interface does not exist: %s"
+msgstr "局域网设备不存在：%s"
+
+msgctxt "mclash"
+msgid "TProxy %s is already in use"
+msgstr "TProxy %s 端口已被占用"
+
+msgctxt "mclash"
+msgid "Boot delay scheduling failed: lock busy"
+msgstr "开机延迟启动计划失败：锁正被占用"
+
+msgctxt "mclash"
+msgid "DNS 1053 is already in use"
+msgstr "DNS 1053 端口已被占用"
+
+msgctxt "mclash"
+msgid "Unable to read runtime proxy settings"
+msgstr "无法读取运行时代理设置"

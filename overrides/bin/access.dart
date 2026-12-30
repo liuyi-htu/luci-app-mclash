@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:yaml/yaml.dart';
 
 const accessRulesPrefix = '# Mclash OpenWrt access-rules: ';
+const accessSubRulesPrefix = '# Mclash OpenWrt access-sub-rules: ';
 
 List<String> accessUserRules(String content) {
   final rules = List<String>.from((loadYaml(content) as Map)['rules'] as List? ?? []);

@@ -105,15 +105,45 @@ class CoreUpdateTest(unittest.TestCase):
 
     def test_readiness_failure_rolls_back_and_verifies_old_core(self):
         shutil.copy(os.environ['MCLASH_TEST_CORE'], self.upload)
-        self.init.write_text('#!/bin/sh\necho "$1" >> "' + str(self.calls) + '"\nexit 0\n')
+        state = self.base / 'state'
+        state.mkdir()
+        runtime = state / 'runtime.yaml'
+        previous = 'rules:\n  - MATCH,DIRECT\n'
+        pending = 'rules:\n  - MATCH,REJECT\n'
+        runtime.write_text(previous)
+        self.config.write_text(pending)
+        self.init.write_text(f'''#!/bin/sh
+echo "$1" >> "{self.calls}"
+if [ "$1" = start ]; then
+    cp "${{MCLASH_ROLLBACK_PROFILE:-{self.config}}}" "{runtime}"
+fi
+''')
         original = self.base / 'original'
         original.write_bytes(self.original)
-        self.ui.write_text('#!/bin/sh\nif cmp -s "' + str(self.core) + '" "' + str(original) + '"; then echo \'{"running":true}\'; else echo \'{"running":false}\'; fi\n')
+        self.ui.write_text(f'''#!/bin/sh
+if cmp -s "{self.core}" "{original}" && grep -q 'MATCH,DIRECT' "{runtime}"; then
+    echo '{{"running":true}}'
+else
+    echo '{{"running":false}}'
+fi
+''')
         result = self.run_update()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.core.read_bytes(), self.original)
         self.assertEqual(self.calls.read_text().splitlines(), ['stop', 'start', 'stop', 'start'])
-        self.assertIn('Previous core restored; service is running again', (self.base / 'state/update.status').read_text())
+        self.assertEqual(runtime.read_text(), previous)
+        self.assertEqual(self.config.read_text(), pending)
+        self.assertIn('Previous core restored; service is running again', (state / 'update.status').read_text())
+
+    def test_stop_failure_does_not_attempt_restart(self):
+        shutil.copy(os.environ['MCLASH_TEST_CORE'], self.upload)
+        self.ui.write_text('#!/bin/sh\necho \'{"running":true}\'\n')
+        self.init.write_text(f'#!/bin/sh\necho "$1" >> "{self.calls}"\n[ "$1" != stop ]\n')
+        result = self.run_update()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.core.read_bytes(), self.original)
+        self.assertEqual(self.calls.read_text().splitlines(), ['stop'])
+        self.assertIn('Failed to stop service', result.stderr)
 
     def test_starting_service_is_not_treated_as_stopped(self):
         shutil.copy(os.environ['MCLASH_TEST_CORE'], self.upload)

@@ -4,9 +4,13 @@ Run checks from the repository root. Set `PYTHONDONTWRITEBYTECODE=1` to avoid Py
 
 | Test | Coverage |
 | --- | --- |
+| config_language_test.py | Built-in group language conversion across installed/removed Chinese catalogs, sequence/DNS variants and legacy metadata |
 | domain_resolution_test.py | Bounded system/core DNS, authenticated queries and safe failure with native SDK jshn |
 | domain_resolution_core_test.py | Real-core fake-IP DNS bypass, IPv4/IPv6 conversion and safe controller failure on loopback; requires MCLASH_TEST_CORE |
-| backend_test.py | Service state, configuration protection, subscription fetch and locks |
+| group_health_core_test.py | Real-core validation of group types, status expressions, balancing strategies and four built-in policy choices; requires MCLASH_TEST_CORE |
+| group_chain_core_test.py | Real local HTTP double-hop for upstream nodes/groups, plain-group isolation, refresh/disable/legacy retention and Mixed/System/gVisor/MIPS validation; requires MCLASH_TEST_CORE and PyYAML |
+| policy_references_core_test.py | Renamed DNS selectors, provider routes and listeners, including URL encoding and quoted group names; requires MCLASH_TEST_CORE and PyYAML |
+| backend_test.py | Service state, configuration protection, subscription fetch, private runtime proxy settings and locks; optional MCLASH_TEST_CORE validates authenticated SOCKS/HTTP downloads and redirects |
 | probe_test.py / browser_probe_test.js | Router/browser latency probes |
 | frontend_test.js / management_ui_test.js | UI interaction, configuration protection and dialogs |
 | source_policy_core_test.py | Real-core source-policy routing with loopback-only HTTP; requires MCLASH_TEST_CORE |

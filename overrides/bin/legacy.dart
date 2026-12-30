@@ -8,6 +8,8 @@ String migrateLegacyConfig(String content) {
   content = content.replaceAll("# Mclash OpenWrt \u63a7\u5236: true", "# Mclash OpenWrt controller: true");
   content = content.replaceAll("# Mclash \u4ee3\u7406\u7ec4\u6b63\u5219: ", "# Mclash group-filters: ");
   content = content.replaceAll("# Mclash \u4ee3\u7406\u7ec4 DIRECT: ", "# Mclash group-direct: ");
+  content = content.replaceAll("# Mclash \u4ee3\u7406\u7ec4 REJECT: ", "# Mclash group-reject: ");
+  content = content.replaceAll("# Mclash \u4ee3\u7406\u7ec4 IP \u7b5b\u9009: ", "# Mclash group-ip-filters: ");
   content = content.replaceAll("# Mclash \u56fd\u5185\u6b63\u5219: ", "# Mclash domestic-filter: ");
   content = content.replaceAll("# Mclash \u56fd\u5916\u6b63\u5219: ", "# Mclash foreign-filter: ");
   content = content.replaceAll("# Mclash \u5168\u5c40\u94fe\u8def: ", "# Mclash global-chain: ");
@@ -23,8 +25,6 @@ String migrateLegacyConfig(String content) {
   content = content.replaceAll("# Mclash \u8ba2\u9605\u7528\u91cf: ", "# Mclash subscription-usage: ");
   content = content.replaceAll("# Mclash \u8ba2\u9605\u914d\u7f6e\u6a21\u677f", "# Mclash subscription configuration template");
   content = content.replaceAll("# Mclash \u4ee3\u7406\u7ec4\u300c", "# Mclash proxy group [");
-  content = content.replaceAll("\ud83d\ude80 \u56fd\u5185", "\ud83d\ude80 Domestic");
-  content = content.replaceAll("\ud83c\udf0d \u56fd\u5916", "\ud83c\udf0d Foreign");
   content = content.replaceAll("\ud83d\udd17 \u540e\u7f6e\u5165\u53e3", "\ud83d\udd17 Back-chain entry");
   content = content.replaceAll("\ud83d\udd17 \u94fe\u5f0f\u8282\u70b9", "\ud83d\udd17 Proxy chain");
   return content;

@@ -1,5 +1,6 @@
 import 'package:yaml/yaml.dart';
 import 'package:yaml_edit/yaml_edit.dart';
+import 'config_management.dart' show renameRuleSetInRule, ruleReferencesProvider;
 
 Map<String, Map<String, dynamic>> configRuleProviders(String content) {
   final config = loadYaml(content);
@@ -26,9 +27,6 @@ Map<String, Map<String, dynamic>> configRuleProviders(String content) {
   }
   return result;
 }
-
-RegExp _reference(String name) =>
-    RegExp('(^|[,(])\\s*RULE-SET\\s*,\\s*${RegExp.escape(name)}\\s*(?=[,)])');
 
 Iterable<String> _rules(dynamic config) sync* {
   for (final rule in config['rules'] as List? ?? []) {
@@ -102,8 +100,7 @@ String updateConfigRuleProvider(
   final editor = YamlEditor(content)..update(['rule-providers'], next);
   if (oldName != null && oldName != name) {
     final config = loadYaml(content) as Map;
-    String rename(String rule) => rule.replaceAllMapped(
-        _reference(oldName), (match) => '${match[1]}RULE-SET,$name');
+    String rename(String rule) => renameRuleSetInRule(rule, oldName, name);
     if (config['rules'] is List) {
       editor.update(['rules'],
           [for (final rule in config['rules']) rename(rule as String)]);
@@ -121,7 +118,7 @@ String updateConfigRuleProvider(
 
 String deleteConfigRuleProvider(String content, String name) {
   final config = loadYaml(content) as Map;
-  if (_rules(config).any((rule) => _reference(name).hasMatch(rule))) {
+  if (_rules(config).any((rule) => ruleReferencesProvider(rule, name))) {
     throw const FormatException('This provider is still referenced; edit or delete the corresponding RULE-SET rules first');
   }
   final providers = configRuleProviders(content)..remove(name);

@@ -39,11 +39,11 @@ cd luci-app-mclash
 # Both SDKs: ./build-openwrt.sh all
 ```
 
-Both builds also produce a separate `luci-i18n-mclash-zh-cn` package and checksum. Install that package alongside the main package to enable Chinese UI translations.
+Both builds also produce a separate `luci-i18n-mclash-zh-cn` package. Install that package alongside the main package to enable Chinese UI translations.
 
 The pinned arm64 SDK is ImmortalWrt 25.12.1 filogic and produces APK; the x86_64 SDK is ImmortalWrt 24.10.4 and produces IPK. These names describe the SDK, not a bundled Mihomo architecture. Use a matching SDK or firmware source for other firmware releases.
 
-Packages and `.sha256` files are stored in `dist/`, logs in `.build-logs/` and caches in `.build-cache/`.
+Packages and `SHA256SUMS.txt` are stored in `dist/`, logs in `.build-logs/` and caches in `.build-cache/`.
 
 | Variable | Purpose |
 | --- | --- |

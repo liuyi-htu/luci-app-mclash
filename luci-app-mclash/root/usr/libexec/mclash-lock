@@ -1,32 +1,50 @@
 #!/bin/sh
-mclash_lock_stamp() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
-mclash_lock_claim() { printf '%s %s %s\n' "$$" "$(mclash_lock_stamp $$)" "$1" > "$LOCK/owner.$$" && mv -f "$LOCK/owner.$$" "$LOCK/owner"; }
-mclash_lock_acquire() {
- mkdir -p /var/lock
- if ! mkdir "$LOCK" 2>/dev/null; then
-  read -r owner_pid owner_stamp owner_action 2>/dev/null < "$LOCK/owner" || owner_pid=''
-  case "$owner_pid" in ''|*[!0-9]*)
-   # Some OpenWrt images have no stat applet. Observe ownerless locks for
-   # ten seconds before recovering; never steal a lock still being claimed.
-   local now since
+mclash_lock_stamp() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+mclash_lock_write_owner() {
+ local stamp
+ stamp="$(mclash_lock_stamp $$)"
+ printf '%s %s %s\n' "$$" "$stamp" "$1" > "$LOCK/owner.$$" && mv -f "$LOCK/owner.$$" "$LOCK/owner"
+}
+mclash_lock_is_stale() {
+ local dir="$1" pid stamp action now since
+ read -r pid stamp action 2>/dev/null < "$dir/owner" || pid=''
+ case "$pid" in
+  ''|*[!0-9]*)
    now="$(date +%s)"
-   (set -C; printf '%s\n' "$now" > "$LOCK/orphan-since") 2>/dev/null || true
-   read -r since 2>/dev/null < "$LOCK/orphan-since" || return 1
+   (set -C; printf '%s\n' "$now" > "$dir/orphan-since") 2>/dev/null || true
+   read -r since 2>/dev/null < "$dir/orphan-since" || return 1
    case "$since" in ''|*[!0-9]*) return 1 ;; esac
    [ "$((now - since))" -gt 10 ] || return 1
-   read -r owner_pid owner_stamp owner_action 2>/dev/null < "$LOCK/owner" || owner_pid=''
-   case "$owner_pid" in ''|*[!0-9]*) ;; *) return 1 ;; esac
+   read -r pid stamp action 2>/dev/null < "$dir/owner" || pid=''
+   case "$pid" in ''|*[!0-9]*) return 0 ;; *) return 1 ;; esac
    ;;
-   *) [ "$(mclash_lock_stamp "$owner_pid")" != "$owner_stamp" ] || return 1 ;;
-  esac
-  rm -f "$LOCK/owner" "$LOCK/orphan-since"
-  rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || return 1
- fi
- mclash_lock_claim "$1"
+  *)
+   [ -n "$stamp" ] && [ "$(mclash_lock_stamp "$pid")" != "$stamp" ]
+   ;;
+ esac
 }
-mclash_lock_release() {
- read -r owner_pid owner_stamp owner_action 2>/dev/null < "$LOCK/owner" || return 1
- [ "$owner_pid" = "$$" ] || return 1
- rm -f "$LOCK/owner" "$LOCK/orphan-since"
+# The guard inode stays in place, so all contenders serialize on the same
+# kernel lock. An interrupted holder cannot leave a locked recovery guard.
+mclash_lock_acquire() {
+ case "$LOCK" in */*) mkdir -p "${LOCK%/*}" || return 1 ;; esac
+ (
+  flock -w 2 9 || exit 1
+  if ! mkdir "$LOCK" 2>/dev/null; then
+   mclash_lock_is_stale "$LOCK" || exit 1
+   rm -f "$LOCK"/owner* "$LOCK/orphan-since"
+   rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || exit 1
+  fi
+  mclash_lock_write_owner "$1"
+ ) 9>>"$LOCK.guard"
+}
+mclash_lock_claim() (
+ flock -w 2 9 || exit 1
+ mclash_lock_write_owner "$1"
+) 9>>"$LOCK.guard"
+mclash_lock_release() (
+ flock -w 2 9 || exit 1
+ read -r owner_pid owner_stamp owner_action 2>/dev/null < "$LOCK/owner" || exit 1
+ [ "$owner_pid" = "$$" ] && [ "$(mclash_lock_stamp "$$")" = "$owner_stamp" ] || exit 1
+ rm -f "$LOCK"/owner* "$LOCK/orphan-since"
  rmdir "$LOCK" 2>/dev/null
-}
+) 9>>"$LOCK.guard"

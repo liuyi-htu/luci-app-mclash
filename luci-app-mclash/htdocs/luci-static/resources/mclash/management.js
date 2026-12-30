@@ -3,31 +3,39 @@
 'require ui';
 'require mclash.notify as notifications';
 'require mclash.overrides as overrides';
+'require mclash.template as template';
 
 return baseclass.extend({
-	render: function(getContent, saveContent, getRunning) {
+	render: function(getContent, saveContent, getRunning, getVersion) {
 		var self = this, locked = false, actionButtons = [];
+		getVersion = getVersion || getContent;
 		function setRunning(active) { locked = !!active; actionButtons.forEach(function(n) { n.disabled = locked || n.mclashBusy; }); }
 		function summary() { return overrides.call('summary', getContent()); }
 		function notice(err) { notifications.show(err.message || String(err), 'error'); }
-		function action(label, fn, style) {
+		function checkVersion(version) {
+			if (version !== getVersion()) throw new Error(_('Configuration was modified elsewhere; reload and retry', 'mclash'));
+		}
+		function action(label, fn, style, version) {
 			var node = E('button', {'type': 'button', 'class': 'btn mclash-button ' + (style || 'cbi-button-action'), 'click': function(ev) {
 				var button = ev.currentTarget;
 				button.mclashBusy = true; button.disabled = true;
 				return Promise.resolve().then(function() {
 					return Promise.resolve(getRunning()).then(function(active) {
 						if (active) throw new Error(_('Service is starting or exiting; wait before saving', 'mclash'));
+						if (version !== undefined) checkVersion(version);
 						return fn();
 					});
 				}).catch(notice).finally(function() { button.mclashBusy = false; button.disabled = locked; });
 			}}, [label]);
 			actionButtons.push(node); node.disabled = locked; return node;
 		}
-		function change(op, args) {
+		function change(op, args, version) {
+			if (version === undefined) version = getVersion();
 			return Promise.resolve(getRunning()).then(function(active) {
 				if (active) throw new Error(_('Service is starting or exiting; wait before saving', 'mclash'));
-				return overrides.call(op, getContent(), args);
-			}).then(saveContent).then(function(message) { if (message) notifications.show(message, 'success'); return message; });
+				checkVersion(version);
+				return saveContent(overrides.call(op, getContent(), args), undefined, version);
+			}).then(function(message) { if (message) notifications.show(message, 'success'); return message; });
 		}
 		function field(label, input) {
 			input.setAttribute('aria-label', label);
@@ -41,16 +49,17 @@ return baseclass.extend({
 		function modal(title, fields, save, parent) {
 			ui.showModal(title, [E('div', {'class': 'mclash-modal-scroll', 'style': 'max-height:65vh;overflow:auto'}, fields), E('div', {'class': 'right'}, [
 				E('button', {'type': 'button', 'class': 'btn mclash-button', 'click': parent || ui.hideModal}, [_('Cancel', 'mclash')]), ' ',
-				action(_('Save', 'mclash'), function() { return save().then(function() { (parent || ui.hideModal)(); }); }, 'cbi-button-save')
+				action(_('Save', 'mclash'), function() { return save().then(function() { (parent || ui.hideModal)(); }); }, 'cbi-button-save', getVersion())
 			])]);
 		}
 		function listRows(items, edit, remove, reorder, label) {
+			var version = getVersion();
 			return E('div', {}, items.map(function(name, index) {
 				return E('div', {'class': 'mclash-actions'}, [E('strong', {'style': 'flex:1;overflow-wrap:anywhere'}, [label ? label(name) : name]),
-					edit ? action(_('Edit', 'mclash'), function() { return edit(name); }) : '',
-					reorder && index > 0 ? action('↑', function() { var order = items.slice(); order[index] = order[index - 1]; order[index - 1] = name; return reorder(order).then(ui.hideModal); }) : '',
-					reorder && index < items.length - 1 ? action('↓', function() { var order = items.slice(); order[index] = order[index + 1]; order[index + 1] = name; return reorder(order).then(ui.hideModal); }) : '',
-					remove ? action(_('Delete', 'mclash'), function() { return remove(name).then(ui.hideModal); }, 'cbi-button-negative') : ''
+					edit ? action(_('Edit', 'mclash'), function() { return edit(name); }, null, version) : '',
+					reorder && index > 0 ? action('↑', function() { var order = items.slice(); order[index] = order[index - 1]; order[index - 1] = name; return reorder(order).then(ui.hideModal); }, null, version) : '',
+					reorder && index < items.length - 1 ? action('↓', function() { var order = items.slice(); order[index] = order[index + 1]; order[index + 1] = name; return reorder(order).then(ui.hideModal); }, null, version) : '',
+					remove ? action(_('Delete', 'mclash'), function() { return remove(name).then(ui.hideModal); }, 'cbi-button-negative', version) : ''
 				]);
 			}));
 		}
@@ -78,17 +87,69 @@ return baseclass.extend({
 			var choose = E('button', {'type': 'button', 'class': 'btn mclash-button', 'click': function() { file.click(); }}, [_('Choose file', 'mclash')]);
 			ui.showModal(_('Add node', 'mclash'), [
 				E('div', {'class': 'mclash-modal-scroll', 'style': 'max-height:65vh;overflow:auto'}, [
-					listRows(s.manualNodes, null, function(name) { return change('deleteNode', {name: name}); }, function(names) { return change('reorderNodes', {names: names}); }),
+					listRows(s.manualNodes, editNode, function(name) { return change('deleteNode', {name: name}); }, function(names) { return change('reorderNodes', {names: names}); }),
+					action(_('Create node', 'mclash'), function() { editNode(null); }),
 					field(_('Node URL or Mihomo YAML', 'mclash'), link),
-					E('p', {}, [_('Supports a single node, node lists, full configurations and YAML anchors. UTF-8 files up to 8 MiB.', 'mclash')]),
-					E('p', {}, ['VMess / VLESS / Trojan / SS / Hysteria2 / TUIC / AnyTLS / SOCKS / HTTP']),
 					file, choose
 				]),
 				E('div', {'class': 'right'}, [E('button', {'class': 'btn mclash-button', 'click': ui.hideModal}, [_('Cancel', 'mclash')]), ' ', add])
 			]);
 		}
+		function editNode(name) {
+			var original = name ? overrides.call('readNode', getContent(), {name:name}) : null;
+			var draft = Object.assign({}, original || {type:'vmess'}), schema = overrides.call('nodeSchema', getContent());
+			var type = select(Object.keys(schema.protocols), draft.type), fields = E('div'), readers = [];
+			function collect() { readers.forEach(function(read) { read(); }); }
+			function render() {
+				while (fields.firstChild) fields.removeChild(fields.firstChild);
+				readers = [];
+				var options = Object.assign({name:'text'}, schema.fields.BasicOption || {}, schema.fields[schema.protocols[type.value]] || {});
+				var common = ['name','server','port','uuid','password','cipher','network','tls'];
+				var keys = common.filter(function(key) { return key in options; }).concat(Object.keys(draft).filter(function(key) { return key !== 'type' && common.indexOf(key) < 0; }));
+				function addField(key) {
+					var kind = options[key] || 'json', value = draft[key], control;
+					if (kind === 'flag') control = select(['','true','false'], value == null ? '' : String(value));
+					else if (kind === 'text' || kind === 'integer') control = input(value == null ? '' : String(value));
+					else { control = area(value == null ? '' : JSON.stringify(value, null, 2), 4); control.setAttribute('placeholder', 'JSON'); }
+					if (/password|private-key|psk|token/.test(key) && kind === 'text') control.setAttribute('type','password');
+					fields.appendChild(field(key, control));
+					readers.push(function() {
+						var raw = control.value;
+						if (!raw.trim()) { delete draft[key]; return; }
+						if (kind === 'integer') {
+							if (!/^-?\d+$/.test(raw.trim()) || !Number.isSafeInteger(Number(raw))) throw new Error(_('Enter an integer for ', 'mclash') + key);
+							draft[key] = Number(raw);
+						} else if (kind === 'flag') draft[key] = raw === 'true';
+						else if (kind === 'text') draft[key] = raw;
+						else { try { draft[key] = JSON.parse(raw); } catch (error) { throw new Error(_('Enter valid JSON for ', 'mclash') + key); } }
+					});
+				}
+				keys.forEach(addField);
+				var extra = select([''].concat(Object.keys(options).filter(function(key) { return keys.indexOf(key) < 0 && key !== 'type'; })), '');
+				extra.addEventListener('change', function() {
+					if (!extra.value) return;
+					try { collect(); } catch (err) { notice(err); return; }
+					var key = extra.value; draft[key] = options[key] === 'flag' ? false : ''; render();
+				});
+				fields.appendChild(field(_('Additional field', 'mclash'), extra));
+			}
+			type.addEventListener('change', function() {
+				try { collect(); } catch (err) { type.value = draft.type; notice(err); return; }
+				var keep = schema.fields[schema.protocols[type.value]] || {};
+				Object.keys(draft).forEach(function(key) { if (key !== 'name' && key !== 'type' && !(key in keep) && !(key in (schema.fields.BasicOption || {}))) delete draft[key]; });
+				draft.type = type.value; render();
+			});
+			render();
+			function showEditor() { modal(_('Manual node', 'mclash'), [field(_('Protocol', 'mclash'), type), fields,
+				name ? action(_('Share node', 'mclash'), function() {
+					var shared = overrides.call('shareNode', getContent(), {name:name}), yaml = area(shared.yaml, 10), link = area(shared.link || '', 4);
+					yaml.readOnly = true; link.readOnly = true;
+					ui.showModal(_('Share node', 'mclash'), [field(_('Mihomo YAML', 'mclash'), yaml), shared.link ? field(_('Share link', 'mclash'), link) : E('span'), E('button', {'class':'btn mclash-button',click:showEditor}, [_('Back', 'mclash')])]);
+				}) : E('span')], function() { collect(); draft.type = type.value; return change('saveNode', {node:draft,original:original}); }, openNodes); }
+			showEditor();
+		}
 		function openHost() {
-			var host = input(summary().host);
+			var host = input(summary().host, _('Leave empty to clear', 'mclash'));
 			modal(_('Edit Host', 'mclash'), [field(_('VMess HTTP / WS Host', 'mclash'), host)], function() { return change('host', {host: host.value.trim()}); });
 		}
 		function orderedChoices(names, selected, onChange, sortable) {
@@ -127,76 +188,214 @@ return baseclass.extend({
 		function openChains() {
 			var s = summary();
 			ui.showModal(_('Proxy chains', 'mclash'), [E('div', {'class': 'mclash-modal-scroll', 'style': 'max-height:65vh;overflow:auto'}, [listRows(Object.keys(s.chains), editChain, function(id) { return change('chain', {id: id, selected: [], targets: [], prepend: !s.chains[id].back}); })]),
-				E('div', {'class': 'mclash-actions'}, [action(_('Add chain', 'mclash'), function() { editChain(s.nextChainId); }), E('button', {'class': 'btn mclash-button', 'click': ui.hideModal}, [_('Close', 'mclash')])])]);
+				E('div', {'class': 'mclash-actions'}, [E('button', {'class': 'btn mclash-button', 'click': openGroups}, [_('Close', 'mclash')])])]);
 		}
 		function editGroup(oldName) {
 			var s = summary(), group = s.groups.find(function(g) { return g.name === oldName; }) || {type: 'select'};
 			var name = input(oldName), type = select(['select', 'url-test', 'fallback', 'load-balance'], group.type);
+			var chain = select(['off','on'], group['mclash-chain-upstream'] ? 'on' : 'off');
+			var choices = [''].concat(s.groups.map(function(g){return g.name;}).concat(s.nodes || []).filter(function(n){return n !== oldName && n !== 'GLOBAL';}));
+			if (group['mclash-chain-upstream'] && choices.indexOf(group['mclash-chain-upstream']) < 0) choices.push(group['mclash-chain-upstream']);
+			var upstream = select(Array.from(new Set(choices)), group['mclash-chain-upstream'] || '');
+			var upstreamField = field(_('Upstream proxy', 'mclash'), upstream);
+			function showUpstream() { upstreamField.setAttribute('style',chain.value === 'on' ? '' : 'display:none'); }
+			chain.addEventListener('change',showUpstream);showUpstream();
 			var filter = input(s.filters[oldName] || '', _('Leave empty to match all nodes', 'mclash'));
-			var direct = E('input', {'type': 'checkbox', 'checked': (s.direct[oldName] != null ? s.direct[oldName] : (group.proxies || []).indexOf('DIRECT') >= 0 || (oldName === '🚀 Domestic' || oldName === '🚀 ' + _('Domestic', 'mclash'))) ? '' : null});
-			var url = input(group.url || ''), interval = input(group.interval == null ? '' : String(group.interval));
+			var savedIp = (s.ipFilters || {})[oldName] || '', portMode = /^port(?::|80$)/.test(savedIp);
+			var ipFilter = select(['off','ipv4','ipv6','port','xxx.*'], portMode ? 'port' : (savedIp || 'off'));
+			var ports = input(savedIp === 'port80' ? '80' : (portMode ? savedIp.slice(5) : '80,443'));
+			var portField = field(_('Node ports (comma separated)', 'mclash'), ports);
+			function showPorts() { portField.setAttribute('style', ipFilter.value === 'port' ? '' : 'display:none'); }
+			ipFilter.addEventListener('change', showPorts); showPorts();
+			var members = group.proxies || [], rejectOptions = s.reject || {};
+			var hasDirect = s.direct[oldName] != null ? s.direct[oldName] : members.indexOf('DIRECT') >= 0;
+			var hasReject = rejectOptions[oldName] != null ? rejectOptions[oldName] : members.indexOf('REJECT') >= 0;
+			var builtin = select(['off', 'DIRECT', 'REJECT', 'DIRECT + REJECT'], hasDirect ? (hasReject ? 'DIRECT + REJECT' : 'DIRECT') : (hasReject ? 'REJECT' : 'off'));
+			var domesticUrl = 'http://connect.rom.miui.com/generate_204', foreignUrl = 'https://www.gstatic.com/generate_204';
+			var domestic = oldName === '🚀 Domestic' || oldName === '🚀 ' + _('Domestic', 'mclash');
+			var url = input(group.url || (domestic ? domesticUrl : foreignUrl)), interval = input(group.interval == null || (group.type === 'select' && group.interval === 0) ? '300' : String(group.interval));
+			var timeout = input(String(group.timeout == null ? 5000 : group.timeout)), tolerance = input(String(group.tolerance == null ? 50 : group.tolerance));
+			var lazy = select(['on', 'off'], group.lazy !== false ? 'on' : 'off');
+			var strategies = ['consistent-hashing','round-robin','sticky-sessions'];
+			if (group.strategy && strategies.indexOf(group.strategy) < 0) strategies.push(group.strategy);
+			var strategy = select(strategies, group.strategy || 'consistent-hashing');
+			var statusEdited = Object.prototype.hasOwnProperty.call(group, 'expected-status');
+			function defaultStatus() { return [domesticUrl,foreignUrl,'http://www.gstatic.com/generate_204'].indexOf(url.value.trim()) >= 0 ? '204' : ''; }
+			var status = input(statusEdited ? String(group['expected-status']) : defaultStatus(), _('Leave empty for any status', 'mclash'));
+			status.addEventListener('input', function() { statusEdited = true; });
+			url.addEventListener('input', function() { if (!statusEdited) status.value = defaultStatus(); });
+			var intervalField = field(_('Test interval (seconds)', 'mclash'), interval);
+			var toleranceField = field(_('Switch tolerance (milliseconds)', 'mclash'), tolerance), strategyField = field(_('Load balancing strategy', 'mclash'), strategy);
+			var advanced = E('div', {'class': 'mclash-health-settings'}, [field(_('Test timeout (milliseconds)', 'mclash'), timeout), field(_('Lazy health checks', 'mclash'), lazy), field(_('Expected HTTP status', 'mclash'), status)]);
 			function fillTestDefaults() {
-				if (type.value !== 'select') {
-					if (!url.value.trim()) url.value = 'https://www.gstatic.com/generate_204';
-					if (!interval.value.trim()) interval.value = '300';
-				}
+				if (!url.value.trim()) url.value = domestic ? domesticUrl : foreignUrl;
+				if (!interval.value.trim()) interval.value = '300';
+				if (!statusEdited) status.value = defaultStatus();
+				var active = type.value !== 'select';
+				intervalField.setAttribute('style', active ? '' : 'display:none');
+				advanced.setAttribute('style', active ? '' : 'display:none');
+				toleranceField.setAttribute('style', type.value === 'url-test' ? '' : 'display:none');
+				strategyField.setAttribute('style', type.value === 'load-balance' ? '' : 'display:none');
 			}
 			type.addEventListener('change', fillTestDefaults); fillTestDefaults();
 			if (oldName === '🚀 Domestic' || oldName === '🌍 Foreign' || oldName === '🚀 ' + _('Domestic', 'mclash') || oldName === '🌍 ' + _('Foreign', 'mclash')) name.disabled = true;
-			modal(_('Proxy group', 'mclash'), [field(_('Name', 'mclash'), name), field(_('Type', 'mclash'), type), field(_('Node matching regex', 'mclash'), filter), field(_('Include DIRECT', 'mclash'), direct), field(_('Test URL', 'mclash'), url), field(_('Test interval (seconds)', 'mclash'), interval)], function() {
+			modal(_('Proxy group', 'mclash'), [field(_('Name', 'mclash'), name), field(_('Type', 'mclash'), type), field(_('Chain proxy', 'mclash'), chain), upstreamField, field(_('Node matching regex', 'mclash'), filter), field(_('Node IP filter', 'mclash'), ipFilter), portField, field(_('Built-in policies', 'mclash'), builtin), field(_('Test URL', 'mclash'), url), intervalField, toleranceField, strategyField, advanced], function() {
 				fillTestDefaults();
 				var next = Object.assign({}, group, {name: name.value.trim(), type: type.value});
-				if (url.value.trim()) next.url = url.value.trim(); else delete next.url;
-				if (interval.value.trim()) { var n = Number(interval.value); if (!Number.isInteger(n) || n < 0) throw new Error(_('The interval must be a non-negative integer', 'mclash')); next.interval = n; } else delete next.interval;
-				return change('group', {group: next, oldName: oldName || null, filter: filter.value, includeDirect: direct.checked});
+				if (chain.value === 'on') {
+					if (!upstream.value || upstream.value === next.name) throw new Error(_('Select an upstream proxy', 'mclash'));
+					next['mclash-chain-upstream'] = upstream.value;
+				} else delete next['mclash-chain-upstream'];
+				var address;
+				try { address = new URL(url.value.trim()); } catch (_) {}
+				if (!address || ['http:','https:'].indexOf(address.protocol) < 0 || !address.hostname) throw new Error(_('Enter a valid HTTP or HTTPS test URL', 'mclash'));
+				next.url = url.value.trim();
+				var active = type.value !== 'select';
+				var allowed = active ? ['interval', 'timeout', 'lazy', 'expected-status', 'max-failed-times'] : [];
+				if (type.value === 'url-test') allowed.push('tolerance');
+				if (type.value === 'load-balance') {
+					allowed.push('strategy');
+					if (['consistent-hashing', 'sticky-sessions'].indexOf(strategy.value) >= 0) allowed.push('hash-key');
+				}
+				['interval', 'timeout', 'lazy', 'expected-status', 'max-failed-times', 'tolerance', 'strategy', 'hash-key'].forEach(function(key) { if (allowed.indexOf(key) < 0) delete next[key]; });
+				if (active) {
+					var n = Number(interval.value), ms = Number(timeout.value), expected = status.value.trim();
+					if (!Number.isSafeInteger(n) || n < 0) throw new Error(_('The interval must be a non-negative integer', 'mclash'));
+					if (!timeout.value.trim() || !Number.isSafeInteger(ms) || ms <= 0) throw new Error(_('The test timeout must be a positive integer', 'mclash'));
+					var validStatus = !expected || expected === '*' || expected.split('/').every(function(part) {
+						if (!/^\d{3}(?:-\d{3})?$/.test(part)) return false;
+						var bounds = part.split('-').map(Number);
+						return bounds.every(function(code) { return code >= 100 && code <= 599; }) && (bounds.length === 1 || bounds[0] <= bounds[1]);
+					});
+					if (!validStatus) throw new Error(_('Invalid expected status; use 204, 200/204, 200-299, * or leave empty', 'mclash'));
+					next.interval = n; next.timeout = ms; next.lazy = lazy.value === 'on';
+					if (expected) next['expected-status'] = expected; else delete next['expected-status'];
+				}
+				if (type.value === 'url-test') {
+					var threshold = Number(tolerance.value);
+					if (!tolerance.value.trim() || !Number.isSafeInteger(threshold) || threshold < 0) throw new Error(_('Switch tolerance must be a non-negative integer', 'mclash'));
+					next.tolerance = threshold;
+				} else delete next.tolerance;
+				if (type.value === 'load-balance') next.strategy = strategy.value; else delete next.strategy;
+				var ip = ipFilter.value === 'off' ? '' : ipFilter.value;
+				if (ip === 'port') {
+					var values = ports.value.split(/[,，]/).map(function(p) { return p.trim(); });
+					if (!values.length || !values.every(function(p) { return /^\d+$/.test(p) && Number(p) >= 1 && Number(p) <= 65535; })) throw new Error(_('Enter ports between 1 and 65535, separated by commas', 'mclash'));
+					ip = 'port:' + Array.from(new Set(values.map(Number))).join(',');
+				}
+				var args = {group: next, oldName: oldName || null, includeDirect: builtin.value.indexOf('DIRECT') >= 0, includeReject: builtin.value.indexOf('REJECT') >= 0};
+				if (!oldName || filter.value.trim() !== (s.filters[oldName] || '')) args.filter = filter.value.trim();
+				if (!oldName || ip !== (savedIp === 'port80' ? 'port:80' : savedIp)) args.ipFilter = ip;
+				return change('group', args);
 			}, openGroups);
 		}
 		function openGroups() {
 			var s = summary(), names = s.groups.map(function(g) { return g.name; });
 			ui.showModal(_('Proxy group management', 'mclash'), [listRows(names, function(name) {
-				if (s.managedGroups.indexOf(name) >= 0) throw new Error(_('Chain groups are managed by Proxy chains', 'mclash'));
+				if (s.managedGroups.indexOf(name) >= 0) throw new Error(_('Edit this group in Proxy chains', 'mclash'));
 				editGroup(name);
-			}, function(name) { return change('deleteGroup', {name: name}); }, function(names) { return change('reorderGroups', {names: names}); }, function(name) { return name === '🚀 Domestic' ? '🚀 ' + _('Domestic', 'mclash') : name === '🌍 Foreign' ? '🌍 ' + _('Foreign', 'mclash') : name; }),
-				E('div', {'class': 'mclash-actions'}, [action(_('Add proxy group', 'mclash'), function() { editGroup(null); }), E('button', {'class': 'btn mclash-button', 'click': ui.hideModal}, [_('Close', 'mclash')])])]);
+			}, function(name) {
+				var refs = overrides.call('groupReferences',getContent(),{name:name});
+				if (refs.length) throw new Error(_('Group is used by', 'mclash') + ': ' + refs.map(function(ref){return _(ref.kind,'mclash') + (ref.name ? ': ' + ref.name : '');}).join('; '));
+				return change('deleteGroup', {name: name});
+			}, function(names) { return change('reorderGroups', {names: names}); }, function(name) { return name === '🚀 Domestic' ? '🚀 ' + _('Domestic', 'mclash') : name === '🌍 Foreign' ? '🌍 ' + _('Foreign', 'mclash') : name; }),
+				E('div', {'class': 'mclash-actions'}, [
+					Object.keys(s.chains || {}).length ? action(_('Proxy chains', 'mclash'), openChains) : E('span'),
+					action(_('Add proxy group', 'mclash'), function() { editGroup(null); }),
+					action(_('Restore default proxy groups', 'mclash'), function() {
+						var defaultNames = ['🚀 Domestic', '🌍 Foreign', '🚀 ' + _('Domestic', 'mclash'), '🌍 ' + _('Foreign', 'mclash')];
+						var managed = s.managedGroups || [];
+						var removed = names.filter(function(name) { return defaultNames.indexOf(name) < 0 && managed.indexOf(name) < 0; });
+						removed.forEach(function(name) {
+							var refs = overrides.call('groupReferences', getContent(), {name: name}).filter(function(ref) { return !(ref.kind === 'Proxy group' && removed.indexOf(ref.name) >= 0); });
+							if (refs.length) throw new Error(name + ' - ' + _('Group is used by', 'mclash') + ': ' + refs.map(function(ref) { return _(ref.kind, 'mclash') + (ref.name ? ': ' + ref.name : ''); }).join('; '));
+						});
+						ui.showModal(_('Restore default proxy groups', 'mclash'), [
+							E('div', {'class': 'mclash-actions'}, [
+								E('button', {'type': 'button', 'class': 'btn mclash-button', 'click': openGroups}, [_('Cancel', 'mclash')]),
+								action(_('Confirm', 'mclash'), function() { return change('resetGroups', {template: template.text}).then(openGroups); }, 'cbi-button-save')
+							])
+						]);
+					}),
+					E('button', {'class': 'btn mclash-button', 'click': ui.hideModal}, [_('Close', 'mclash')])
+				])]);
 		}
 		function editProvider(oldName) {
-			var provider = summary().providers[oldName] || {type: 'http', behavior: 'domain', format: 'yaml', interval: 86400};
+			var s = summary(), provider = (s.allProviders || s.providers)[oldName] || {type: 'http', behavior: 'domain', format: 'yaml', interval: 86400};
+			var foreignPolicy = '🌍 ' + _('Foreign', 'mclash'), defaultDownload = s.policies.indexOf(foreignPolicy) >= 0 ? foreignPolicy : (s.policies.indexOf('🌍 Foreign') >= 0 ? '🌍 Foreign' : 'DIRECT');
+			var downloadProxy = select(['DIRECT'].concat(s.policies.filter(function(p) { return ['DIRECT','REJECT','REJECT-DROP','PASS','COMPATIBLE','GLOBAL'].indexOf(p) < 0; })), provider.proxy || defaultDownload);
+			var enabled = select(['on','off'], provider['mclash-disabled'] === true ? 'off' : 'on');
 			var name = input(oldName), type = select(['http', 'file', 'inline'], provider.type);
 			var behavior = select(['domain', 'ipcidr', 'classical'], provider.behavior), format = select(['yaml', 'text', 'mrs'], provider.format || 'yaml');
 			var url = input(provider.url), path = input(provider.path), interval = input(provider.interval == null ? '' : String(provider.interval));
 			var payload = area((provider.payload || []).join('\n'));
-			modal(_('Rule provider', 'mclash'), [field(_('Name', 'mclash'), name), field(_('Source', 'mclash'), type), field(_('Behavior', 'mclash'), behavior), field(_('Format', 'mclash'), format), field(_('Download URL', 'mclash'), url), field(_('File path', 'mclash'), path), field(_('Update interval (seconds)', 'mclash'), interval), field(_('Inline rules (one per line)', 'mclash'), payload)], function() {
+			var statusField = field(_('Enabled', 'mclash'), enabled);
+			modal(_('Rule provider', 'mclash'), [statusField, field(_('Name', 'mclash'), name), field(_('Source', 'mclash'), type), field(_('Behavior', 'mclash'), behavior), field(_('Format', 'mclash'), format), field(_('Download URL', 'mclash'), url), field(_('Download via', 'mclash'), downloadProxy), field(_('File path', 'mclash'), path), field(_('Update interval (seconds)', 'mclash'), interval), field(_('Inline rules (one per line)', 'mclash'), payload)], function() {
 				var next = Object.assign({}, provider, {type: type.value, behavior: behavior.value, format: format.value});
+				if (enabled.value === 'off') next['mclash-disabled'] = true; else delete next['mclash-disabled'];
 				delete next.url; delete next.payload; delete next.interval; delete next.path;
 				if (type.value === 'http') {
+					next.proxy = downloadProxy.value;
 					next.url = url.value.trim();
 					if (interval.value.trim()) { var n = Number(interval.value); if (!Number.isInteger(n) || n < 0) throw new Error(_('The interval must be a non-negative integer', 'mclash')); next.interval = n; }
 				}
+				if (type.value !== 'http') delete next.proxy;
 				if (type.value !== 'inline' && path.value.trim()) next.path = path.value.trim();
 				if (type.value === 'inline') next.payload = payload.value.split(/\r?\n/).map(function(line) { return line.trim(); }).filter(Boolean);
 				return change('provider', {name: name.value.trim(), oldName: oldName || null, provider: next});
 			}, openProviders);
 		}
 		function openProviders() {
-			ui.showModal(_('Rule provider management', 'mclash'), [listRows(Object.keys(summary().providers), editProvider, function(name) { return change('deleteProvider', {name: name}); }),
+			var providers = summary().allProviders || summary().providers, names = Object.keys(providers);
+			var version = getVersion();
+			var rows = listRows(names, editProvider, function(name) { return change('deleteProvider', {name: name}); });
+			Array.from(rows.children).forEach(function(row,index) {
+				var name = names[index], box = E('input', {type:'checkbox','aria-label':_('Enabled', 'mclash'),checked:providers[name]['mclash-disabled']!==true?'':null,change:function() {
+					var provider = Object.assign({},providers[name]);
+					if (box.checked) delete provider['mclash-disabled']; else provider['mclash-disabled']=true;
+					return change('provider',{name:name,oldName:name,provider:provider},version).then(openProviders).catch(function(err){notice(err);openProviders();});
+				}});row.appendChild(box);
+			});
+			ui.showModal(_('Rule provider management', 'mclash'), [rows,
 				E('div', {'class': 'mclash-actions'}, [action(_('Add rule provider', 'mclash'), function() { editProvider(null); }), E('button', {'class': 'btn mclash-button', 'click': ui.hideModal}, [_('Close', 'mclash')])])]);
 		}
-		function editRule(index) {
-			var rules = summary().rules.slice(), rule = input(index == null ? '' : rules[index]);
-			modal(_('Rule', 'mclash'), [field(_('Rule', 'mclash'), rule), E('p', {}, [_('Available policies: ', 'mclash') + summary().policies.join(', ')])], function() {
-				var value = rule.value.trim();
-				if (!value || /[\r\n]/.test(value)) throw new Error(_('Enter one rule', 'mclash'));
-				if (index == null) rules.push(value); else rules[index] = value;
-				return change('rules', {rules: rules});
-			}, openRules);
-		}
-		function openRules() {
-			var rules = summary().rules, indices = rules.map(function(rule, index) { return String(index); });
-			ui.showModal(_('Rule management', 'mclash'), [listRows(indices, function(index) { editRule(Number(index)); }, function(index) {
-				return change('rules', {rules: rules.filter(function(rule, i) { return i !== Number(index); })});
-			}, function(order) { return change('rules', {rules: order.map(function(index) { return rules[Number(index)]; })}); }, function(index) { return (Number(index) + 1) + '-' + rules[Number(index)]; }),
-				E('div', {'class': 'mclash-actions'}, [action(_('Add rule', 'mclash'), function() { editRule(null); }), E('button', {'class': 'btn mclash-button', 'click': ui.hideModal}, [_('Close', 'mclash')])])]);
-		}
+
+        function ruleEntries() {
+            var s = summary();
+            return s.ruleState ? s.ruleState.rules.map(function(e) { return Object.assign({}, e); }) : s.rules.map(function(r) { return {text:r,enabled:true}; });
+        }
+        function saveRules(entries, version) {
+            return summary().ruleState ? change('ruleEntries', {entries:entries}, version) : change('rules',{rules:entries.map(function(e){return e.text;})}, version);
+        }
+        function editRule(index) {
+            var entries = ruleEntries(), rule = input(index == null ? '' : entries[index].text);
+            modal(_('Rule', 'mclash'), [field(_('Rule', 'mclash'), rule)], function() {
+                var value = rule.value.trim();
+                if (!value || /[\r\n]/.test(value)) throw new Error(_('Enter one rule', 'mclash'));
+                if (index == null) entries.push({text:value,enabled:true}); else entries[index].text = value;
+                return saveRules(entries);
+            }, openRules);
+        }
+        function openRules() {
+            var entries = ruleEntries(), indices = entries.map(function(_,i){return String(i);});
+            var version = getVersion();
+            var rows = listRows(indices,function(i){editRule(Number(i));},function(i){return saveRules(entries.filter(function(_,j){return j!==Number(i);}));},
+                function(order){return saveRules(order.map(function(i){return entries[Number(i)];}));},
+                function(i){return (Number(i)+1)+'-'+entries[Number(i)].text;});
+            if (summary().ruleState) Array.from(rows.children).forEach(function(row,i) {
+                var box=E('input',{type:'checkbox',checked:entries[i].enabled!==false?'':null,disabled:/^\s*MATCH\s*,/i.test(entries[i].text)?'':null,
+                    change:function(){entries[i].enabled=box.checked;return saveRules(entries, version).then(openRules).catch(function(err){notice(err);openRules();});}});
+                row.appendChild(box);
+            });
+            ui.showModal(_('Rule management', 'mclash'),[rows,E('div',{'class':'mclash-actions'},[
+                action(_('Add rule', 'mclash'),function(){editRule(null);}),
+                action(_('Rule providers', 'mclash'),openProviders),
+                action(_('Restore default rules', 'mclash'),function(){
+                    ui.showModal(_('Restore default rules', 'mclash'),[
+                        E('button',{'class':'btn',click:openRules},[_('Cancel', 'mclash')]),
+                        action(_('Confirm', 'mclash'),function(){return change('resetRules',{template:template.text}).then(openRules);})]);
+                }), E('button',{'class':'btn mclash-button',click:ui.hideModal},[_('Close', 'mclash')])])]);
+        }
 		function openDNS() {
 			var dns = area(summary().dnsYaml || '{}\n', 16);
 			modal(_('DNS management', 'mclash'), [field(_('DNS configuration (YAML)', 'mclash'), dns)], function() {
@@ -204,20 +403,22 @@ return baseclass.extend({
 			});
 		}
 		var actions = {
-			addNode: [_('Add node', 'mclash'), openNodes], host: [_('Edit Host', 'mclash'), openHost], prependProxy: [_('Proxy chains', 'mclash'), openChains],
-			groups: [_('Proxy group management', 'mclash'), openGroups], ruleProviders: [_('Rule provider management', 'mclash'), openProviders], rules: [_('Rule management', 'mclash'), openRules], dns: [_('DNS management', 'mclash'), openDNS]
+			addNode: [_('Add node', 'mclash'), openNodes], host: [_('Edit Host', 'mclash'), openHost],
+			groups: [_('Proxy group management', 'mclash'), openGroups], rules: [_('Rule management', 'mclash'), openRules], dns: [_('DNS management', 'mclash'), openDNS]
 		};
 		var menu = E('div', {'class': 'mclash-rule-groups'});
-		var icons = {addNode: '+', host: '⌘', prependProxy: '⇄', groups: '◈', ruleProviders: '▤', rules: '≡', dns: '⌕'};
+		var icons = {addNode: '+', host: '⌘', groups: '◈', rules: '≡', dns: '⌕'};
 		function refreshMenu() {
 			while (menu.firstChild) menu.removeChild(menu.firstChild);
 			var order;
 			try { order = summary().actions; } catch (_) { order = Object.keys(actions); }
 			order = order.slice();
+			if (order.indexOf('groups') < 0 && order.indexOf('prependProxy') >= 0) order.push('groups');
+			if (order.indexOf('rules') < 0 && order.indexOf('ruleProviders') >= 0) order.push('rules');
 			if (order.indexOf('dns') < 0) order.push('dns');
 			[
-				{key:'nodes',title:_('Node management', 'mclash'),keys:['addNode','host','prependProxy']},
-				{key:'rules',title:_('Policies and rules', 'mclash'),keys:['groups','ruleProviders','rules','dns']}
+				{key:'nodes',title:_('Node management', 'mclash'),keys:['addNode','host']},
+				{key:'rules',title:_('Policies and rules', 'mclash'),keys:['groups','rules','dns']}
 			].forEach(function(group) {
 				var tiles = group.keys.filter(function(key) { return order.indexOf(key) >= 0; }).map(function(key) {
 					var tile = action(actions[key][0], actions[key][1], 'mclash-rule-tile');
